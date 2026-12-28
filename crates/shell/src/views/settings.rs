@@ -404,8 +404,17 @@ fn rows(l: &mut List, p: Page) {
             if !st.accounts.is_empty() {
                 l.section(tr("Accounts"));
                 for (p, seat) in st.accounts.iter().zip(seats(&cfg.ai, &st.accounts)) {
-                    let used = p.main(cfg.ai.number, utc(st)).map_or(String::new(), |w| limit(&cfg.ai, w.used));
-                    let sub = if p.maker == p.name { used } else { format!("{}, {used}", p.maker) };
+                    let mut parts = vec![];
+                    if p.maker != p.name {
+                        parts.push(p.maker.clone());
+                    }
+                    if let Some(w) = p.main(cfg.ai.number, utc(st)) {
+                        parts.push(limit(&cfg.ai, w.used));
+                    }
+                    if let Some(b) = &p.balance {
+                        parts.push(b.display());
+                    }
+                    let sub = parts.join(", ");
                     let to = |s: Seat| -> Change {
                         let id = p.id.clone();
                         Rc::new(move |c: &mut Config| {
@@ -416,10 +425,11 @@ fn rows(l: &mut List, p: Page) {
                 }
             }
             l.section(tr("On the bar"));
+            let compact = if st.accounts.iter().any(|p| p.balance.is_some()) { tr("Compact") } else { tr("Only rings") };
             l.pick(
                 tr("How much to show"),
                 tr("A click always shows everything"),
-                picks!(cfg.ai.detail, ai.detail; tr("Only rings") => Detail::Rings, tr("Numbers") => Detail::Numbers, tr("Names too") => Detail::Names),
+                picks!(cfg.ai.detail, ai.detail; compact => Detail::Rings, tr("Numbers") => Detail::Numbers, tr("Names too") => Detail::Names),
             );
             l.pick(tr("Numbers and rings show"), "", picks!(cfg.ai.count, ai.count; tr("What is left") => Count::Left, tr("What is used") => Count::Used));
             l.pick(tr("Which limit"), "", picks!(cfg.ai.number, ai.number; tr("The most used") => Number::Fullest, tr("Session") => Number::Session, tr("Week") => Number::Week));
@@ -487,7 +497,10 @@ fn rows(l: &mut List, p: Page) {
 }
 
 /// Limits from anywhere, in the format of `usage::own`.
-const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200}]}"#;
+const EXAMPLE: &str = r#"[
+  {"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "minutes": 43200}]},
+  {"name": "API", "currency": "USD", "balance": "12.50"}
+]"#;
 
 fn accent(l: &mut List) {
     let st = l.ui.st;

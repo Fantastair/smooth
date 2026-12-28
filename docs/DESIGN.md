@@ -215,6 +215,10 @@ Plan limits are read, never asked for. `core/usage.rs` turns each source into th
 line, the history the Claude app keeps of its percentages (without when they start over; that is taken from another reading if one knows), and files or addresses in a format of our own. The same account from two sources is one account, with the newer numbers. An
 account T3 Code has not refreshed for a day longer than the others is a leftover and is not shown. Numbers, bars and rings say what is left, unless the settings ask for what is used.
 
+A custom source can also supply the available balance of an account. Money has no window or reset time.
+It follows the same visibility and freshness rules as the account. Only percentage windows contribute rings,
+forecasts and notifications. A saved provider response goes through the same reader, without a new timer or any credentials.
+
 The agents of T3 Code come from its database, `userdata/statev2.sqlite`. It is opened read-only and only for the length of one query (3 ms on a
 database of 1.2 GB), because T3 Code replaces the file when it tidies up, and only after its write-ahead log has changed. The query asks for
 titles and states, never for messages. `core/agents.rs` decides what they mean, by the rules T3 Code applies itself. A database this does not

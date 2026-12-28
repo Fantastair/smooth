@@ -86,6 +86,9 @@ fn plan_limits() {
         for w in &p.windows {
             let _ = (w.current(1_782_290_000), w.runs_out(1_782_290_000), w.gone(1_782_290_000));
         }
+        if let Some(b) = &p.balance {
+            let _ = (b.display(), b.compact());
+        }
         let _ = p.main(Default::default(), 1_782_290_000);
     };
     feed(&[r#"{"rate_limits":{"five_hour":{"used_percentage":58.2,"resets_at":1782300000},"seven_day":{"used_percentage":34,"resets_at":1782900000}},"model":{"display_name":"x"}}"#], |t| {
@@ -97,6 +100,9 @@ fn plan_limits() {
     feed(
         &[
             r#"{"displayName":"Work","driver":"cursor","instanceId":"cursor_work","enabled":true,"usageLimits":{"checkedAt":"2026-12-24T21:05:33.309Z","windows":[{"label":"Overall","usedPercent":66.6,"resetsAt":"2027-01-16T12:10:54.000Z","windowDurationMins":44640}],"resetCredits":{"availableCount":1}}}"#,
+            r#"{"name":"API","balance":"12.50","currency":"EUR"}"#,
+            r#"{"balance_infos":[{"currency":"CNY","total_balance":"0.001"}]}"#,
+            r#"{"data":{"total_credits":25,"total_usage":23.8}}"#,
             r#"[{"name":"Budget","windows":[{"label":"Tokens","used":40,"of":200,"resets_at":"2027-02-01T00:00:00+02:00","minutes":43200}]}]"#,
         ],
         |t| usage::own(t, "file", 0).into_iter().for_each(look),

@@ -9,6 +9,7 @@ use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
 use smooth_core::date::{countdown, minutes, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, span, tr, weekday_short};
+use smooth_core::usage::{seats, Plan};
 use smooth_core::{rect, Rect};
 
 pub const H: f32 = 40.0;
@@ -77,7 +78,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
         s.tip = match i {
-            Island::Ai if st.cfg.ai.detail == Detail::Rings => Some(s.detail.clone()),
+            Island::Ai if st.cfg.ai.detail == Detail::Rings || on_bar(st).any(|p| p.balance.is_some()) => Some(s.detail.clone()),
             Island::ShowDesktop => Some(s.label.clone()),
             _ => None,
         };
@@ -97,7 +98,18 @@ fn detail(st: &State, i: Island) -> String {
         }),
         Island::Network => format!("{} {}, {} {}", tr("Download"), speed(s.down), tr("Upload"), speed(s.up)),
         Island::Ai => {
-            let all: Vec<_> = on_bar(st).map(|(p, w)| format!("{} {}", p.name, percent(st.cfg.ai.shown(w.used / 100.0)))).collect();
+            let all: Vec<_> = on_bar(st)
+                .map(|p| {
+                    let mut parts = vec![p.name.clone()];
+                    if let Some(w) = p.main(st.cfg.ai.number, utc(st)) {
+                        parts.push(percent(st.cfg.ai.shown(w.used / 100.0)));
+                    }
+                    if let Some(b) = &p.balance {
+                        parts.push(b.display());
+                    }
+                    parts.join(" ")
+                })
+                .collect();
             let what = if st.cfg.ai.count == Count::Left && !all.is_empty() { format!("{} ", tr("Left:")) } else { String::new() };
             what + &all.join(", ")
         }
@@ -144,10 +156,9 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
     }
 }
 
-/// The AI accounts on the bar, each with the limit that stands for it.
-fn on_bar(st: &State) -> impl Iterator<Item = (&smooth_core::usage::Plan, smooth_core::usage::Window)> {
-    let seats = smooth_core::usage::seats(&st.cfg.ai, &st.accounts);
-    st.accounts.iter().zip(seats).filter(|x| x.1 == smooth_core::config::Seat::Bar).filter_map(|(p, _)| Some((p, p.main(st.cfg.ai.number, utc(st))?)))
+/// Balances have no percentage window, but still follow the account's seat.
+fn on_bar(st: &State) -> impl Iterator<Item = &Plan> {
+    st.accounts.iter().zip(seats(&st.cfg.ai, &st.accounts)).filter(|x| x.1 == smooth_core::config::Seat::Bar).map(|x| x.0)
 }
 
 pub fn percent(v: f32) -> String {
@@ -375,30 +386,48 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Ai => {
             let mut any = false;
             let cfg = &st.cfg.ai;
-            if cfg.detail == Detail::Rings && on_bar(st).next().is_some() {
-                // One small thing, quiet until a limit is nearly used up. The rest is a click away.
+            let accounts: Vec<_> = on_bar(st).collect();
+            let rings = cfg.detail == Detail::Rings;
+            if rings && accounts.iter().any(|p| !p.windows.is_empty()) {
+                // Keep the compact rings for subscriptions even when a balance sits beside them.
                 f.x = (f.h - 24.0) / 2.0;
                 f.add(24.0, |ui, r| {
-                    for (i, (_, w)) in on_bar(st).take(3).enumerate() {
+                    for (i, w) in accounts.iter().filter_map(|p| p.main(cfg.number, utc(st))).take(3).enumerate() {
                         let v = w.used / 100.0;
                         ui.p.ring(r.cx(), r.cy(), 10.6 - 3.7 * i as f32, 2.3, cfg.shown(v), if v > 0.8 { load_color(&c, v) } else { c.dim }, load_track(&c, v));
                     }
                 });
-                f.x += (f.h - 24.0) / 2.0;
-                return;
+                if !accounts.iter().any(|p| p.balance.is_some()) {
+                    f.x += (f.h - 24.0) / 2.0;
+                    return;
+                }
+                any = true;
             }
-            for (p, w) in on_bar(st) {
-                let v = w.used / 100.0;
-                let shown = cfg.shown(v);
+            for p in accounts {
+                if rings && p.balance.is_none() {
+                    continue;
+                }
+                let window = if rings { None } else { p.main(cfg.number, utc(st)) };
                 f.gap(if any { 12.0 } else { 0.0 });
                 any = true;
-                f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, load_color(&c, v), load_track(&c, v)));
-                f.gap(7.0);
+                if let Some(w) = &window {
+                    let v = w.used / 100.0;
+                    f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, cfg.shown(v), load_color(&c, v), load_track(&c, v)));
+                    f.gap(7.0);
+                }
                 if cfg.detail == Detail::Names {
                     f.text(&p.name, 12.5, 400, c.dim);
                     f.gap(5.0);
                 }
-                f.sized(&percent(shown), "88%", 13.0, 600, c.text);
+                if let Some(w) = window {
+                    f.sized(&percent(cfg.shown(w.used / 100.0)), "88%", 13.0, 600, c.text);
+                    if p.balance.is_some() {
+                        f.gap(7.0);
+                    }
+                }
+                if let Some(b) = &p.balance {
+                    f.text(&b.compact(), 13.0, 600, if b.amount <= 0.0 { c.bad } else { c.text });
+                }
             }
             if !any {
                 f.icon(g::BOLT, 14.0, c.dim);
@@ -771,6 +800,29 @@ pub fn code(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn balances_keep_their_value_and_follow_their_seat() {
+        use super::*;
+        use smooth_core::config::Seat;
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.accounts = smooth_core::usage::own(r#"[{"name":"Plan","windows":[{"used":20}]},{"name":"API","currency":"USD","balance":12}]"#, "file", 0);
+        let balance = st.accounts[1].balance.as_ref().unwrap().display();
+        for mode in [Detail::Rings, Detail::Numbers, Detail::Names] {
+            st.cfg.ai.detail = mode;
+            for count in [Count::Used, Count::Left] {
+                st.cfg.ai.count = count;
+                let text = detail(&st, Island::Ai);
+                assert!(text.contains(&format!("API {balance}")));
+                assert!(text.contains(&percent(st.cfg.ai.shown(0.2))));
+            }
+        }
+        for seat in [Seat::Panel, Seat::Hidden] {
+            st.cfg.ai.accounts.insert("file#API".into(), seat);
+            assert!(!detail(&st, Island::Ai).contains("API"));
+        }
+    }
+
     #[test]
     fn show_desktop_is_a_button_without_a_panel() {
         use super::*;

@@ -3,6 +3,9 @@ use crate::config::{Ai, Number, Seat};
 use crate::date::{Date, DAY};
 use serde_json::Value;
 
+mod balance;
+pub use balance::Balance;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Window {
     /// What is limited, when it is not simply everything: a model, a feature.
@@ -23,6 +26,8 @@ pub struct Plan {
     /// Whose service it is; may be the same as the name.
     pub maker: String,
     pub windows: Vec<Window>,
+    /// Available funds, independent of any percentage limits.
+    pub balance: Option<Balance>,
     /// When the numbers were written, Unix seconds.
     pub seen: i64,
     /// How often a limit can still be reset by hand.
@@ -161,7 +166,7 @@ pub fn claude(json: &str, seen: i64) -> Option<Plan> {
         Some(Window { label: String::new(), used: num(w, &["used_percentage"])? as f32, resets_at: secs(num(w, &["resets_at"])?), length })
     };
     let windows: Vec<_> = [win("five_hour", 5 * 3600), win("seven_day", 7 * DAY)].into_iter().flatten().collect();
-    (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, seen, spare: 0 })
+    (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, balance: None, seen, spare: 0 })
 }
 
 /// Session files arrive in descending modification order. A later write can be
@@ -195,7 +200,7 @@ pub fn claude_app(json: &str, now: i64) -> Option<Plan> {
         Some(Window { label: String::new(), used: if now - seen >= length { 0.0 } else { used }, resets_at: 0, length })
     };
     let windows: Vec<_> = [win("fh", 5 * 3600), win("sd", 7 * DAY)].into_iter().flatten().collect();
-    (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, seen, spare: 0 })
+    (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, balance: None, seen, spare: 0 })
 }
 
 /// The last limits recorded in a Codex session file (one JSON object per line).
@@ -219,7 +224,7 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
             let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).map(secs).or_else(|| num(w, &["resets_in_seconds"]).map(|t| seen + secs(t))).unwrap_or(0);
             windows.push(Window { label: String::new(), used: num(w, &["used_percent", "usedPercent"])? as f32, resets_at, length: long });
         }
-        (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, seen, spare: 0 })
+        (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, balance: None, seen, spare: 0 })
     })
 }
 
@@ -264,6 +269,7 @@ pub fn t3(json: &str) -> Option<Plan> {
         name: if text("displayName").is_empty() { maker.clone() } else { text("displayName").into() },
         maker,
         windows,
+        balance: None,
         seen: limits.get("checkedAt").and_then(moment).unwrap_or(0),
         spare: limits.pointer("/resetCredits/availableCount").and_then(Value::as_u64).unwrap_or(0) as u32,
     })
@@ -271,17 +277,22 @@ pub fn t3(json: &str) -> Option<Plan> {
 
 /// Numbers somebody writes down for us: one account, a list of them, or `{"accounts": […]}`.
 /// `{"name": "…", "windows": [{"label": "…", "used": 42, "of": 100, "resets_at": …, "minutes": 10080}]}`
+/// Any account may also include `"balance": 12.50, "currency": "CNY"` instead of or alongside its windows.
 pub fn own(json: &str, from: &str, seen: i64) -> Vec<Plan> {
     if let Some(p) = t3(json) {
         return vec![p];
     }
     let Ok(v) = serde_json::from_str::<Value>(json) else { return vec![] };
-    let list = match v.get("accounts").unwrap_or(&v) {
-        Value::Array(a) => a.clone(),
-        one => vec![one.clone()],
+    let list = v.get("accounts").unwrap_or(&v);
+    // A single local wallet export can use its file name. Never put a URL on the bar.
+    let file_name = || {
+        if list.is_array() || from.contains("://") {
+            return None;
+        }
+        std::path::Path::new(from).file_stem()?.to_str()
     };
-    let plan = |v: &Value| {
-        let name = v.get("name")?.as_str()?.to_string();
+    let mut out = vec![];
+    for v in list.as_array().map_or(std::slice::from_ref(list), Vec::as_slice) {
         let one = |w: &Value| {
             let of = num(w, &["of"]).filter(|o| *o > 0.0).unwrap_or(100.0);
             Some(Window {
@@ -291,11 +302,22 @@ pub fn own(json: &str, from: &str, seen: i64) -> Vec<Plan> {
                 length: length(num(w, &["minutes"])),
             })
         };
-        let windows: Vec<_> = v.get("windows")?.as_array()?.iter().filter_map(one).collect();
-        let seen = v.get("seen").and_then(moment).unwrap_or(seen);
-        (!windows.is_empty()).then(|| Plan { id: format!("{from}#{name}"), maker: name.clone(), name, windows, seen, spare: 0 })
-    };
-    list.iter().filter_map(plan).collect()
+        let windows: Vec<_> = v.get("windows").and_then(Value::as_array).into_iter().flatten().filter_map(one).collect();
+        let failed = v.get("ok") == Some(&Value::Bool(false)) || matches!(v.get("status").and_then(Value::as_str), Some("error" | "signed-out" | "failed"));
+        let balance = if failed { None } else { Balance::read(v) };
+        let timestamp = v.get("seen").or_else(|| balance.as_ref().and_then(|_| v.get("time")));
+        let seen = timestamp.and_then(moment).unwrap_or(seen);
+        if windows.is_empty() && balance.is_none() {
+            if !failed {
+                out.extend(balance::provider(v, from, seen));
+            }
+            continue;
+        }
+        let name = v.get("name").and_then(Value::as_str).or_else(|| balance.as_ref().and_then(|_| file_name()));
+        let Some(name) = name else { continue };
+        out.push(Plan { id: format!("{from}#{name}"), maker: name.into(), name: name.into(), windows, balance, seen, spare: 0 });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -399,6 +421,7 @@ mod tests {
         assert_eq!((p.len(), p[0].id.as_str(), p[0].windows[0].used, p[0].windows[0].resets_at, p[0].seen), (1, "f#Budget", 25.0, DAY, 9));
         assert_eq!(own(r#"{"accounts":[{"name":"A","windows":[{"used":300}]}]}"#, "f", 0)[0].windows[0].used, 100.0);
         assert_eq!(own(T3, "f", 0)[0].id, "cursor_work");
+        assert_eq!(own(r#"{"name":"Plan","time":60,"windows":[{"used":40}]}"#, "f", 9)[0].seen, 9);
         assert!(own("{", "f", 0).is_empty() && own("{}", "f", 0).is_empty());
     }
     #[test]

@@ -184,6 +184,31 @@ can put a limit on the bar:
 `used` is a percentage unless there is an `of`. `resets_at` is a date or Unix seconds, `minutes` is how long the limit runs; both
 may be left out. For several accounts, give a list of these, or `{"accounts": [...]}`. The file is read again every few minutes.
 
+### Pay-as-you-go balances
+
+For a prepaid API, give the amount still available and its three-letter currency code. The same source can
+show a subscription and a balance together.
+
+```json
+[
+  {"name": "Plan", "windows": [{"used": 40}]},
+  {"name": "API", "balance": "12.50", "currency": "USD"}
+]
+```
+
+The bar shows `$12.50` next to the plan ring, even in compact mode. Click for the currency code and more
+decimal places. Switching between used and left only changes percentages. Choose *In the panel* or *Hidden*
+under *Accounts* to keep an amount off the bar.
+
+- `balance` takes a number or decimal string. `amount` and `total_balance` also work, as does
+  `"balance": {"amount": 12.50, "currency": "USD"}`. An account can have both `windows` and a balance.
+- Give each account in a list a distinct name. A single local balance can use the file name without the extension.
+- A script can also save the response from [DeepSeek](https://api-docs.deepseek.com/api/get-user-balance/)
+  or [OpenRouter](https://openrouter.ai/docs/api/api-reference/credits/get-remaining-credits) directly.
+  Smooth reads each DeepSeek currency separately and subtracts OpenRouter usage from purchased credits.
+  Keep API keys in the script's environment. Smooth reads the saved JSON or an HTTPS feed you supply.
+  Never put a key in the URL.
+
 ## Known limits
 
 - Virtual desktops and Win+Tab stay with Windows.
