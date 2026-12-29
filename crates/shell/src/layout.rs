@@ -39,6 +39,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     items.retain(|i| i.kind != Island::Tray || i.w > 0.0);
     // The apps take what the others leave.
     let n = st.tasks_on(ctx.monitor).len();
+    let owner = grown.map(|(i, _)| i);
     loop {
         let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + GAP).sum();
         let (least, room) = (10.0 + bar::SLOT, ctx.w - margin * 2.0 - others);
@@ -49,7 +50,8 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         // Too tight: apps matter more than the widgets, and those furthest from the pill go first. What only is to be
         // clicked goes after all that is to be read.
         let rank = |i: Island| (!matches!(i, Island::Tray | Island::ShowDesktop), from_pill(i));
-        let Some(out) = items.iter().map(|i| i.kind).filter(|i| !i.fixed()).max_by_key(|i| rank(*i)) else { break };
+        // Keep the island showing an open panel even if its button would no longer fit.
+        let Some(out) = items.iter().map(|i| i.kind).filter(|i| !i.fixed() && Some(*i) != owner).max_by_key(|i| rank(*i)) else { break };
         items.retain(|i| i.kind != out);
     }
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
@@ -367,6 +369,22 @@ mod tests {
             let (first, last) = (v[0].1, v[v.len() - 1].1);
             assert!(first.x >= MARGIN && (first.x - (w - last.right())).abs() <= 1.0, "{first:?} {last:?} on {w}");
         }
+    }
+    #[test]
+    fn an_open_ai_panel_survives_a_tighter_bar() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(1920.0, 1080.0);
+        st.cfg.bar.order = vec![Island::Apps, Island::Pill, Island::Ai, Island::Status];
+        let row = islands(&st, &sh, &mut ctx, None);
+        // Just too narrow for the AI button at rest.
+        let margin = st.cfg.bar.distance;
+        ctx.w = row.last().unwrap().1.right() - row[0].1.x + 2.0 * margin - 1.0;
+        assert!(no_room(&st, &sh, ctx).contains(&Island::Ai));
+        let size = crate::views::widgets::size(&st, ctx, &What::Widget(Island::Ai));
+        let open = islands(&st, &sh, &mut ctx, Some((Island::Ai, size)));
+        let panel = open.iter().find(|p| p.0 == Island::Ai).unwrap().1;
+        assert_eq!((panel.w, panel.h), size);
+        assert!(panel.x >= margin && panel.right() <= ctx.w - margin);
     }
     #[test]
     fn moved_settings_stay_on_the_screen() {

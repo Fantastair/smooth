@@ -69,6 +69,7 @@ pub fn panel_owner(w: &What) -> Option<Island> {
     match w {
         What::Home | What::Start | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
         What::Quick(_) => Some(Island::Status),
+        What::Widget(Island::Ai) => Some(Island::Ai),
         _ => None,
     }
 }
@@ -1353,6 +1354,7 @@ mod tests {
                 assert_eq!(grows_from(&st, &what), (!floating).then_some(Island::Pill));
             }
             assert_eq!(grows_from(&st, &What::Quick(Quick::Main)), (!floating).then_some(Island::Status));
+            assert_eq!(grows_from(&st, &What::Widget(Island::Ai)), (!floating).then_some(Island::Ai));
             assert_eq!(grows_from(&st, &What::Widget(Island::Github)), None);
         }
     }
