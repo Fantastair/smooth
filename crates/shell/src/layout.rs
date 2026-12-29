@@ -96,14 +96,18 @@ fn inset(st: &State) -> f32 {
 pub fn room(st: &State, ctx: Ctx) -> f32 {
     ctx.h - if st.cfg.bar.floating_panels { inset(st) + MARGIN } else { 24.0 }
 }
-/// What a panel belongs to: opening one closes the one before, which can move its island.
+/// The same island expands in place or anchors the floating widget.
+pub fn widget_owner(what: &What) -> Option<Island> {
+    match what {
+        What::Weather => Some(Island::Status),
+        // More apps belongs to the overflow button. Keep the app icons available.
+        What::Widget(i) if *i != Island::Apps => Some(*i),
+        _ => None,
+    }
+}
+/// Opening one panel closes the one before, which can move its island.
 pub fn anchored(what: &What, from: Rect, places: &[(Island, Rect)]) -> Rect {
-    let island = match what {
-        What::Weather => Island::Status,
-        // The rest of the apps opens at its button, not at the island.
-        What::Widget(i) if *i != Island::Apps => *i,
-        _ => return from,
-    };
+    let Some(island) = widget_owner(what) else { return from };
     places.iter().find(|p| p.0 == island).map_or(from, |p| p.1)
 }
 
@@ -371,20 +375,22 @@ mod tests {
         }
     }
     #[test]
-    fn an_open_ai_panel_survives_a_tighter_bar() {
+    fn an_open_widget_survives_a_tighter_bar() {
         let sh = shared();
-        let (mut ctx, mut st) = screen(1920.0, 1080.0);
-        st.cfg.bar.order = vec![Island::Apps, Island::Pill, Island::Ai, Island::Status];
-        let row = islands(&st, &sh, &mut ctx, None);
-        // Just too narrow for the AI button at rest.
-        let margin = st.cfg.bar.distance;
-        ctx.w = row.last().unwrap().1.right() - row[0].1.x + 2.0 * margin - 1.0;
-        assert!(no_room(&st, &sh, ctx).contains(&Island::Ai));
-        let size = crate::views::widgets::size(&st, ctx, &What::Widget(Island::Ai));
-        let open = islands(&st, &sh, &mut ctx, Some((Island::Ai, size)));
-        let panel = open.iter().find(|p| p.0 == Island::Ai).unwrap().1;
-        assert_eq!((panel.w, panel.h), size);
-        assert!(panel.x >= margin && panel.right() <= ctx.w - margin);
+        for i in [Island::Cpu, Island::Ai, Island::Wallpaper] {
+            let (mut ctx, mut st) = screen(1920.0, 1080.0);
+            st.cfg.bar.order = vec![Island::Apps, Island::Pill, i, Island::Status];
+            let row = islands(&st, &sh, &mut ctx, None);
+            // Just too narrow for the button at rest.
+            let margin = st.cfg.bar.distance;
+            ctx.w = row.last().unwrap().1.right() - row[0].1.x + 2.0 * margin - 1.0;
+            assert!(no_room(&st, &sh, ctx).contains(&i));
+            let size = crate::views::widgets::size(&st, ctx, &What::Widget(i));
+            let open = islands(&st, &sh, &mut ctx, Some((i, size)));
+            let panel = open.iter().find(|p| p.0 == i).unwrap().1;
+            assert_eq!((panel.w, panel.h), size);
+            assert!(panel.x >= margin && panel.right() <= ctx.w - margin);
+        }
     }
     #[test]
     fn moved_settings_stay_on_the_screen() {
