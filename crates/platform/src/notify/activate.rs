@@ -4,6 +4,7 @@ use super::{database, decode, tell, Click, Note, EPOCH, SECOND};
 use crate::sqlite::Db;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::core::*;
+use windows::Data::Xml::Dom::{XmlDocument, XmlLoadSettings};
 use windows::Win32::Foundation::{E_ACCESSDENIED, E_NOINTERFACE, E_NOTIMPL, S_OK};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
 
@@ -63,8 +64,21 @@ impl Note {
             return Some(false);
         }
         let n = decode(db, self.id, sender.clone(), at, xml, group, std::slice::from_ref(self));
-        Some(self.same_record(&n))
+        Some(self.same_record(&n) && app_action(xml).unwrap_or(false))
     }
+}
+
+// A rejected protocol also decodes to no Click. Only let Windows activate the sender's own
+// action. Read the real root at click time, ignoring comments and any buttons inside it.
+fn app_action(xml: &str) -> Result<bool> {
+    let settings = XmlLoadSettings::new()?;
+    settings.SetProhibitDtd(true)?;
+    settings.SetResolveExternals(false)?;
+    let document = XmlDocument::new()?;
+    document.LoadXmlWithSettings(&HSTRING::from(xml), &settings)?;
+    let root = document.DocumentElement()?;
+    let kind = root.GetAttribute(h!("activationType"))?.to_string_lossy();
+    Ok(root.TagName()? == "toast" && (kind.is_empty() || kind.eq_ignore_ascii_case("foreground") || kind.eq_ignore_ascii_case("background")))
 }
 
 fn outcome(status: HRESULT) -> Activation {
@@ -132,6 +146,36 @@ fn original(note: &Note, current: impl FnOnce() -> bool) -> Activation {
 mod tests {
     use super::*;
     use windows::Win32::Foundation::{E_FAIL, S_FALSE};
+
+    #[test]
+    fn protocol_links_stay_with_the_shell_even_when_it_rejects_them() {
+        use smooth_core::toast::click;
+        for address in ["search:query=a", "Search-MS:query=a", "ms-msdt:test", "file:///test", "shell:AppsFolder"] {
+            let xml = format!("<toast activationType='protocol' launch='{address}'/>");
+            assert_eq!(click(&xml), None, "{address}");
+            assert!(!app_action(&xml).unwrap(), "{address}");
+        }
+        let link = "<toast activationType='protocol' launch='ms-settings:printers'/>";
+        assert_eq!(click(link), Some(Click::Open("ms-settings:printers".into())));
+        assert!(!app_action(link).unwrap());
+    }
+
+    #[test]
+    fn only_the_senders_action_can_reach_the_controller() {
+        for xml in ["<toast/>", "<toast activationType='Foreground'/>", "<toast activationType='background'/>", "<toast><actions><action activationType='protocol'/></actions></toast>"] {
+            assert!(app_action(xml).unwrap(), "{xml}");
+        }
+        for xml in [
+            "<toast activationType='system'/>",
+            "<!-- <toast/> --><toast activationType='protocol'/>",
+            "<toast launch='x' activationType='pr&#111;tocol'/>",
+            "<other/>",
+            "<toast",
+            "<!DOCTYPE toast><toast/>",
+        ] {
+            assert!(!app_action(xml).unwrap_or(false), "{xml}");
+        }
+    }
 
     #[test]
     fn the_app_gets_its_words_first_and_only_a_missing_listener_uses_windows() {

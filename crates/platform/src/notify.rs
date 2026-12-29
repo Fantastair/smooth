@@ -405,6 +405,13 @@ mod tests {
         // Two same-looking toasts are separately addressable. Only the selected ID may be opened.
         assert!(all[0].unique_in(&all));
         assert_eq!(all[0].current(&db, 1000), Some(true));
+        // A rejected address and a toast without launch arguments both have no Click.
+        db.rows(c"UPDATE Notification SET Payload = replace(Payload, '<toast>', '<toast activationType=\"protocol\" launch=\"search:query=a\">') WHERE Id = 1", 0).unwrap();
+        let rejected = notes(&db, 1000, 500 * SECOND, &all).unwrap();
+        assert_eq!(rejected[0], all[0]);
+        assert_eq!(rejected[0].current(&db, 1000), Some(false));
+        db.rows(c"UPDATE Notification SET Payload = replace(Payload, '<toast activationType=\"protocol\" launch=\"search:query=a\">', '<toast>') WHERE Id = 1", 0).unwrap();
+        assert_eq!(all[0].current(&db, 1000), Some(true));
         assert_eq!(all[0].current(&db, 1001), Some(false));
         assert_eq!(Note { id: 2, ..all[0].clone() }.current(&db, 1000), Some(false));
         assert_eq!(Note { id: 5, ..all[0].clone() }.current(&db, 1000), Some(false));
