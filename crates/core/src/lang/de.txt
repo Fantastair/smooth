@@ -385,6 +385,7 @@ Nothing = Nichts
 Memory = Arbeitsspeicher
 Processor = Prozessor
 Graphics card = Grafikkarte
+Card to show = Angezeigte Karte
 Disks = Laufwerke
 Screen time = Bildschirmzeit
 Wallpaper = Hintergrundbild

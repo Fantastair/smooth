@@ -105,6 +105,8 @@ pub enum Menu {
     Drive,
     /// The network adapters to measure.
     Adapter,
+    /// The graphics cards.
+    Card,
     RecycleBin,
     /// The question before a page of the settings starts over, or with About all of them.
     Reset(Page),
@@ -656,7 +658,7 @@ pub struct State {
     pub stats: os::stats::Stats,
     pub cpu: VecDeque<f32>,
     /// The load of the graphics card that is shown.
-    pub gpu: VecDeque<f32>,
+    pub gpu: smooth_core::gpu::Past,
     pub traffic: VecDeque<(f32, f32)>,
     /// Those to choose from, as they were when somebody last wanted to.
     pub adapters: Vec<os::stats::Adapter>,
@@ -1160,6 +1162,13 @@ impl State {
         }
         let of = |key: &String| (0..self.tray.len()).filter(|i| self.tray[*i].available() && self.tray[*i].pin_key == *key).collect::<Vec<_>>();
         bar.tray_pins.iter().flat_map(of).collect()
+    }
+    /// The names of the graphics cards. Two of the same model cannot be told apart.
+    pub fn cards(&self) -> Vec<&str> {
+        let mut all: Vec<&str> = self.stats.gpus.iter().map(|g| g.name.as_str()).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
     }
     /// All tray icons somebody wants to see, in their order for the panels.
     pub fn tray_icons(&self) -> Vec<usize> {

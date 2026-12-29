@@ -369,6 +369,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "bar.adapter",
             "bar.bits",
             "bar.gpu",
+            "bar.card",
             "bar.desktops",
             "bar.tray_arrow",
             "status.seconds",
@@ -755,7 +756,18 @@ fn islands(l: &mut List) {
             l.pick(tr("Speeds"), "", picks!(cfg.bar.bits, bar.bits; bytes.as_str() => false, tr("Mbps") => true));
         }
         if i == Island::Gpu && now.is_some() {
-            l.warn = cfg.bar.gpu == GpuShows::Temperature && st.stats.gpus.first().is_some_and(|g| g.celsius.is_none());
+            let (cards, card) = (st.cards(), cfg.bar.card.as_str());
+            if cards.len() > 1 || !card.is_empty() {
+                let name = match card {
+                    "" => tr("Automatic"),
+                    _ if cards.contains(&card) || cards.is_empty() => card,
+                    _ => tr("Not connected"),
+                };
+                let w = l.ui.p.measure(name, 13.0, 600);
+                l.select(tr("Card to show"), "", name, w, Menu::Card);
+            }
+            // One that was chosen may only be asleep.
+            l.warn = cfg.bar.gpu == GpuShows::Temperature && card.is_empty() && st.stats.gpus.first().is_some_and(|g| g.celsius.is_none());
             let sub = if l.warn { tr("This card does not tell its temperature") } else { "" };
             l.pick(
                 tr("On the graphics card island"),
