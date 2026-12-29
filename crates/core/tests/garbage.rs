@@ -104,6 +104,7 @@ fn plan_limits() {
             r#"{"name":"API","balance":"12.50","currency":"EUR"}"#,
             r#"{"balance_infos":[{"currency":"CNY","total_balance":"0.001"}]}"#,
             r#"{"data":{"total_credits":25,"total_usage":23.8}}"#,
+            r#"{"balance":"95.50","total_used":"4.50"}"#,
             r#"[{"name":"Budget","windows":[{"label":"Tokens","used":40,"of":200,"resets_at":"2027-02-01T00:00:00+02:00","minutes":43200}]}]"#,
         ],
         |t| usage::own(t, "file", 0).into_iter().for_each(look),

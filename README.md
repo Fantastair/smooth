@@ -262,9 +262,11 @@ under *Accounts* to keep an amount off the bar.
 - `balance` takes a number or decimal string. `amount` and `total_balance` also work, as does
   `"balance": {"amount": 12.50, "currency": "USD"}`. An account can have both `windows` and a balance.
 - Give each account in a list a distinct name. A single local balance can use the file name without the extension.
-- A script can also save the response from [DeepSeek](https://api-docs.deepseek.com/api/get-user-balance/)
-  or [OpenRouter](https://openrouter.ai/docs/api/api-reference/credits/get-remaining-credits) directly.
+- A script can also save the response from [DeepSeek](https://api-docs.deepseek.com/api/get-user-balance/),
+  [OpenRouter](https://openrouter.ai/docs/api/api-reference/credits/get-remaining-credits) or
+  [Vercel AI Gateway](https://vercel.com/docs/ai-gateway/sdks-and-apis/rest-api#check-credit-balance) directly.
   Smooth reads each DeepSeek currency separately and subtracts OpenRouter usage from purchased credits.
+  For Vercel, Smooth shows `balance` in USD. Lifetime spending (`total_used`) and Token Pass credits stay separate.
   Keep API keys in the script's environment. Smooth reads the saved JSON or an HTTPS feed you supply.
   Never put a key in the URL.
 

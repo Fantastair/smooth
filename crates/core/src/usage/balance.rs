@@ -75,7 +75,16 @@ pub(super) fn provider(v: &Value, from: &str, seen: i64) -> Vec<Plan> {
         let left = num(data, &["total_credits"])? - num(data, &["total_usage"])?;
         Some(account("OpenRouter", Balance::new(left, "USD")?))
     };
-    v.get("data").and_then(router).into_iter().collect()
+    let vercel = || {
+        if v.get("currency").is_some() {
+            return None;
+        }
+        // Both fields are USD strings. Lifetime spend identifies the response and is already deducted.
+        let dollars = |key: &str| v.get(key)?.as_str()?.parse::<f64>().ok().filter(|n| n.is_finite());
+        dollars("total_used")?;
+        Some(account("Vercel AI Gateway", Balance::new(dollars("balance")?, "USD")?))
+    };
+    v.get("data").and_then(router).or_else(vercel).into_iter().collect()
 }
 
 #[cfg(test)]
@@ -143,6 +152,40 @@ mod tests {
         }
         let plans = own(r#"[{"name":"A","amount":0,"currency":"JPY","seen":7},{"name":"A","total_balance":5,"currency":"JPY","seen":6}]"#, "f", 0);
         assert_eq!(merge(plans)[0].balance.as_ref().unwrap().formatted(true, false), "JPY 0.00");
+    }
+
+    #[test]
+    fn vercel_reports_the_balance_separately_from_lifetime_spend_and_token_pass() {
+        let json = r#"{"balance":"95.50","total_used":"4.50","token_pass":{"remaining":"12.34","window":{"limit":"4.00","used":"1.25"}}}"#;
+        let plans = own(json, "credits.json", 123);
+        assert_eq!(plans.len(), 1);
+        let p = &plans[0];
+        assert_eq!((p.name.as_str(), p.seen), ("Vercel AI Gateway", 123));
+        assert_eq!(p.balance.as_ref().unwrap().formatted(true, false), "$95.50");
+        assert!(p.windows.is_empty());
+
+        let empty = own(r#"{"balance":"0","total_used":"123.45"}"#, "credits.json", 124);
+        assert_eq!(empty[0].id, p.id);
+        assert_eq!(empty[0].balance.as_ref().unwrap().formatted(false, false), "USD 0.00");
+        assert!(empty[0].windows.is_empty());
+    }
+
+    #[test]
+    fn vercel_requires_both_decimal_strings_and_never_overrides_a_currency() {
+        for json in [
+            r#"{"balance":"5"}"#,
+            r#"{"total_used":"5"}"#,
+            r#"{"balance":"NaN","total_used":"2"}"#,
+            r#"{"balance":"5","total_used":"inf"}"#,
+            r#"{"balance":5,"total_used":"2"}"#,
+            r#"{"balance":"5","total_used":2}"#,
+            r#"{"balance":"5","total_used":"2","currency":"?"}"#,
+            r#"{"balance":"5","total_used":"2","ok":false}"#,
+        ] {
+            assert!(own(json, "f", 0).is_empty(), "{json}");
+        }
+        let plans = own(r#"{"name":"Work","balance":"5","total_used":"2","currency":"EUR"}"#, "f", 0);
+        assert_eq!(plans[0].balance.as_ref().unwrap().formatted(false, false), "EUR 5.00");
     }
 
     #[test]
