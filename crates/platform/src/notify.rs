@@ -5,7 +5,7 @@ pub use activate::{activate, Activation};
 use crate::sqlite::Db;
 use crate::Post;
 use smooth_core::looks::{Asks, Looks};
-use smooth_core::toast::{asks, face, lines, link, session, source, Face};
+use smooth_core::toast::{asks, click, face, lines, session, source, Click, Face};
 use std::collections::HashSet;
 use std::ffi::CStr;
 use std::fs::File;
@@ -15,7 +15,9 @@ use std::time::{Duration, Instant, SystemTime};
 use windows::core::*;
 use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Com::{CoAllowSetForegroundWindow, CoCreateInstance, CLSCTX_LOCAL_SERVER};
 use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+use windows::Win32::UI::Notifications::INotificationActivationCallback;
 use windows::UI::Notifications::Management::*;
 use windows::UI::Notifications::*;
 
@@ -29,8 +31,7 @@ pub struct Note {
     /// Seconds since 1970, UTC.
     pub at: i64,
     pub face: Option<Face>,
-    /// Where a click leads, when the notification says so.
-    pub link: Option<String>,
+    pub click: Option<Click>,
     /// The website, when a browser passes on what one of them says.
     pub source: Option<String>,
     /// The tray icon it came with, whose program wants to know about a click.
@@ -121,7 +122,7 @@ fn decode(db: &Db, id: u32, sender: String, at: &str, xml: &str, group: &str, kn
     Note {
         id,
         app: known.iter().find(|n| n.aumid == sender).map_or_else(|| crate::apps::sender_name(&sender), |n| n.app.clone()),
-        link: link(xml).or_else(|| session(&sender, group)),
+        click: session(&sender, group).map(Click::Open).or_else(|| click(xml)),
         aumid: sender,
         title,
         body: lines.join("\n"),
@@ -154,12 +155,29 @@ fn ask(n: &UserNotification) -> Result<Note> {
         body: lines.join("\n"),
         at: n.CreationTime()?.UniversalTime / SECOND - EPOCH,
         face: None,
-        link: None,
+        click: None,
         source: None,
         // There is no telling, so Windows had better show it.
         asks: true,
         tray: None,
     })
+}
+
+/// Looking up or starting the listener may take a while. Check the click again before sending it.
+fn tell(class: &GUID, aumid: &str, words: &str, current: impl FnOnce() -> bool) -> Activation {
+    unsafe {
+        let Ok(who) = CoCreateInstance::<_, INotificationActivationCallback>(class, None, CLSCTX_LOCAL_SERVER) else { return Activation::Unavailable };
+        // It may come to the front.
+        let _ = CoAllowSetForegroundWindow(&who, None);
+        if !current() {
+            return Activation::Cancelled;
+        }
+        match who.Activate(&HSTRING::from(aumid), &HSTRING::from(words), &[]) {
+            Ok(()) => Activation::Told,
+            // Once Activate was called, an error does not prove that the app ignored it.
+            Err(_) => Activation::Cancelled,
+        }
+    }
 }
 
 /// Removing or clearing a notification through the listener does not always take: Windows keeps handing
@@ -304,7 +322,50 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Notifications::*;
 
+    /// Stands for a program that listens to clicks.
+    #[implement(INotificationActivationCallback)]
+    struct Ear(std::sync::mpsc::Sender<(String, String)>);
+    impl INotificationActivationCallback_Impl for Ear_Impl {
+        fn Activate(&self, app: &PCWSTR, words: &PCWSTR, _: *const NOTIFICATION_USER_INPUT_DATA, _: u32) -> Result<()> {
+            let words = unsafe { words.to_string()? };
+            let _ = self.0.send((unsafe { app.to_string()? }, words.clone()));
+            if words == "heard" {
+                return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
+            }
+            Ok(())
+        }
+    }
+    #[implement(IClassFactory)]
+    struct Door(INotificationActivationCallback);
+    impl IClassFactory_Impl for Door_Impl {
+        fn CreateInstance(&self, _: Ref<IUnknown>, iid: *const GUID, out: *mut *mut std::ffi::c_void) -> Result<()> {
+            unsafe { self.0.query(iid, out).ok() }
+        }
+        fn LockServer(&self, _: BOOL) -> Result<()> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn the_program_hears_of_a_click() {
+        let class = GUID::from_u128(0x3f0c1a52_7d6e_4b1c_9a57_52c1d90e6b11 ^ std::process::id() as u128);
+        let (tx, rx) = channel();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            assert_eq!(tell(&class, "Some.App", "a", || true), Activation::Unavailable);
+            let door: IClassFactory = Door(Ear(tx).into()).into();
+            let open = CoRegisterClassObject(&class, &door, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE).unwrap();
+            assert_eq!(tell(&class, "Some.App", "cancelled", || false), Activation::Cancelled);
+            assert_eq!(tell(&class, "Some.App", "action=open&chat=7", || true), Activation::Told);
+            assert_eq!(tell(&class, "Some.App", "heard", || true), Activation::Cancelled);
+            CoRevokeClassObject(open).unwrap();
+        }
+        assert_eq!(rx.try_recv().unwrap(), ("Some.App".to_string(), "action=open&chat=7".to_string()));
+        assert_eq!(rx.try_recv().unwrap(), ("Some.App".to_string(), "heard".to_string()));
+        assert!(rx.try_recv().is_err());
+    }
     #[test]
     fn a_website_keeps_the_sender_separator() {
         let n = Note {
@@ -315,7 +376,7 @@ mod tests {
             body: String::new(),
             at: 0,
             face: None,
-            link: None,
+            click: None,
             source: Some("test.example".into()),
             asks: false,
             tray: None,
@@ -337,7 +398,7 @@ mod tests {
         ] {
             db.rows(sql, 0).unwrap();
         }
-        let known = Note { id: 9, app: "Some app".into(), aumid: "Some.App".into(), title: String::new(), body: String::new(), at: 0, face: None, link: None, source: None, tray: None, asks: false };
+        let known = Note { id: 9, app: "Some app".into(), aumid: "Some.App".into(), title: String::new(), body: String::new(), at: 0, face: None, click: None, source: None, tray: None, asks: false };
         let all = notes(&db, 1000, 500 * SECOND, std::slice::from_ref(&known)).unwrap();
         assert_eq!(all.iter().map(|n| n.id).collect::<Vec<_>>(), [1, 3, 4, 8], "2 has run out, 5 is no toast, 6 and 7 are from before the restart");
         assert_eq!(all[0], Note { id: 1, title: "Hi".into(), body: "there".into(), at: 900, ..known });
@@ -351,6 +412,13 @@ mod tests {
         assert_eq!(Note { aumid: "Other".into(), ..all[0].clone() }.current(&db, 1000), Some(false));
         assert!(!Note { aumid: "Some.App\0other".into(), ..all[0].clone() }.unique_in(&all));
         let old = all[0].clone();
+        db.rows(c"UPDATE Notification SET Payload = replace(Payload, '<toast>', '<toast launch=\"chat=7\">') WHERE Id = 1", 0).unwrap();
+        let direct = notes(&db, 1000, 500 * SECOND, &all).unwrap().remove(0);
+        assert_eq!(direct.click, Some(Click::Tell("chat=7".into())));
+        assert_eq!(old.current(&db, 1000), Some(false));
+        assert_eq!(direct.current(&db, 1000), Some(true));
+        db.rows(c"UPDATE Notification SET Payload = replace(Payload, '<toast launch=\"chat=7\">', '<toast>') WHERE Id = 1", 0).unwrap();
+        assert_eq!(direct.current(&db, 1000), Some(false));
         for sql in [
             c"CREATE TEMP TABLE NotificationData (NotificationId, Key, Value)",
             c"INSERT INTO NotificationData VALUES (1, 'who', 'Jan'), (3, 'who', 'Ola')",

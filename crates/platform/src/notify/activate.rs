@@ -1,6 +1,6 @@
 //! Ask the Windows notification service to perform the default action of one stored toast.
 //! A sender can keep the destination entirely in the original toast's Activated handler.
-use super::{database, decode, Note, EPOCH, SECOND};
+use super::{database, decode, tell, Click, Note, EPOCH, SECOND};
 use crate::sqlite::Db;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::core::*;
@@ -28,8 +28,11 @@ unsafe trait INotificationController: IUnknown {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activation {
+    /// The sender heard the click. Smooth still needs to dismiss the toast.
+    Told,
+    /// Windows performed the action and owns removal.
     Invoked,
-    /// No dispatch. The sender's explicit URI or tray callback can still be used.
+    /// No dispatch. It is safe to try the next route.
     Unavailable,
     /// Stale, cancelled, or the service may already have delivered the click. Never retry.
     Cancelled,
@@ -41,7 +44,7 @@ impl Note {
     }
 
     fn same_record(&self, n: &Note) -> bool {
-        self.id == n.id && self.aumid == n.aumid && self.at == n.at && self.title == n.title && self.body == n.body && self.link == n.link && self.source == n.source && self.asks == n.asks
+        self.id == n.id && self.aumid == n.aumid && self.at == n.at && self.title == n.title && self.body == n.body && self.click == n.click && self.source == n.source && self.asks == n.asks
     }
 
     /// The controller takes a pair of IDs. Even identical text from the same app is unambiguous.
@@ -73,22 +76,52 @@ fn outcome(status: HRESULT) -> Activation {
     }
 }
 
-/// Run only on a COM worker after an explicit click. No window, banner, or UI tree is needed.
-/// The service removes the notification itself, so never dismiss it before dispatch.
+/// Run on a COM worker. Give the sender its own launch arguments before trying the stored toast.
 pub fn activate(note: &Note, cancelled: &AtomicBool) -> Activation {
-    if cancelled.load(Relaxed) || !note.addressable() {
+    if !note.addressable() {
         return Activation::Cancelled;
     }
-    if note.asks {
-        return Activation::Unavailable;
+    let current = || {
+        let matches = database().and_then(|path| Db::open(&path)).and_then(|db| note.current(&db, crate::util::now()));
+        matches == Some(true) && !cancelled.load(Relaxed)
+    };
+    let callback = |words: &str| {
+        let Some(class) = crate::apps::listener(&note.aumid) else { return Activation::Unavailable };
+        tell(&class, &note.aumid, words, current)
+    };
+    dispatch(note.click.as_ref(), note.asks, cancelled, callback, || original(note, current))
+}
+
+fn dispatch(click: Option<&Click>, asks: bool, cancelled: &AtomicBool, callback: impl FnOnce(&str) -> Activation, fallback: impl FnOnce() -> Activation) -> Activation {
+    if cancelled.load(Relaxed) {
+        return Activation::Cancelled;
     }
+    match click {
+        Some(Click::Open(_)) => return Activation::Cancelled, // Opened directly by the shell.
+        Some(Click::Tell(words)) => {
+            let result = callback(words);
+            if result != Activation::Unavailable {
+                return result;
+            }
+        }
+        None => {}
+    }
+    if cancelled.load(Relaxed) {
+        Activation::Cancelled
+    } else if asks {
+        Activation::Unavailable
+    } else {
+        fallback()
+    }
+}
+
+/// Only Windows knows the body action of a toast without launch arguments.
+fn original(note: &Note, current: impl FnOnce() -> bool) -> Activation {
     let controller: Result<INotificationController> = unsafe { CoCreateInstance(&CONTROLLER, None, CLSCTX_LOCAL_SERVER) };
     let Ok(controller) = controller else { return Activation::Unavailable };
     let group = HSTRING::from(&note.aumid);
     let item = HSTRING::from(note.id.to_string());
-    // Drop the read handle before asking Windows to change the notification store.
-    let current = database().and_then(|path| Db::open(&path)).and_then(|db| note.current(&db, crate::util::now()));
-    if current != Some(true) || cancelled.load(Relaxed) {
+    if !current() {
         return Activation::Cancelled;
     }
     // The two strings live through the call. Null activation data selects the body, never a button.
@@ -99,6 +132,48 @@ pub fn activate(note: &Note, cancelled: &AtomicBool) -> Activation {
 mod tests {
     use super::*;
     use windows::Win32::Foundation::{E_FAIL, S_FALSE};
+
+    #[test]
+    fn the_app_gets_its_words_first_and_only_a_missing_listener_uses_windows() {
+        use Activation::*;
+        let click = Click::Tell("chat=7".into());
+        let cancelled = AtomicBool::new(false);
+        for result in [Told, Cancelled, Unavailable] {
+            let mut calls = vec![];
+            let callback = |words: &str| {
+                assert_eq!(words, "chat=7");
+                calls.push("app");
+                result
+            };
+            let mut tried = false;
+            let action = dispatch(Some(&click), false, &cancelled, callback, || {
+                tried = true;
+                Invoked
+            });
+            assert_eq!(calls, ["app"]);
+            assert_eq!(tried, result == Unavailable);
+            assert_eq!(action, if tried { Invoked } else { result });
+        }
+    }
+
+    #[test]
+    fn only_an_ordinary_toast_without_words_needs_the_controller_directly() {
+        use Activation::*;
+        let cancelled = AtomicBool::new(false);
+        let no_callback = |_: &str| panic!("unexpected callback");
+        let no_controller = || panic!("unexpected controller");
+        let no_launch = smooth_core::toast::click(r#"<toast><visual><binding template="ToastGeneric"/></visual><actions/></toast>"#);
+        assert_eq!(dispatch(no_launch.as_ref(), false, &cancelled, no_callback, || Invoked), Invoked);
+        assert_eq!(dispatch(None, true, &cancelled, no_callback, no_controller), Unavailable);
+        assert_eq!(dispatch(Some(&Click::Open("chat://7".into())), false, &cancelled, no_callback, no_controller), Cancelled);
+        let click = Click::Tell("chat=7".into());
+        let late = |_: &str| {
+            cancelled.store(true, Relaxed);
+            Unavailable
+        };
+        assert_eq!(dispatch(Some(&click), false, &cancelled, late, no_controller), Cancelled);
+        assert_eq!(dispatch(Some(&click), false, &cancelled, no_callback, no_controller), Cancelled);
+    }
 
     #[test]
     fn ambiguous_dispatch_does_not_open_a_second_time() {

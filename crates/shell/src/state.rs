@@ -1,7 +1,7 @@
 //! Everything the interface can show, and everything it can ask for.
 use crate::ui::Badge;
 use smooth_compose::Bitmap;
-use smooth_core::agents::{Agent, Phase};
+use smooth_core::agents::{Agent, Maker, Phase};
 use smooth_core::color::{Color, Contrast, Palette};
 use smooth_core::config::{Agents, Animations, AppsOn, AtRest, Border, Config, Corner, DateShows, Hide, Island, Previews, Profile, Saving, Several, Tool, TrayDrop};
 use smooth_core::date::{countdown, minutes, Date};
@@ -20,7 +20,7 @@ use smooth_core::tasks::{Aside, Task};
 use smooth_core::usage::Plan;
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -108,6 +108,8 @@ pub enum Menu {
     RecycleBin,
     /// The question before a page of the settings starts over, or with About all of them.
     Reset(Page),
+    /// How much of the limits is on the bar.
+    Limits,
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
@@ -515,7 +517,8 @@ pub struct Shot {
     pub away: bool,
 }
 
-/// The pill of one screen is pointed at while it shows music, and has keys for it.
+/// The pill of one screen is pointed at while it shows music, and has keys for it. On an upright bar it lies down for the
+/// pointer whatever it shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Keys {
     pub monitor: isize,
@@ -673,6 +676,10 @@ pub struct State {
     pub louder: Option<(String, f32)>,
     /// A new song, or one that was stopped or went on, is shown until then.
     pub song_until: Option<Instant>,
+    /// Until then the pill of an upright bar lies down for what has begun, see `pill_news`.
+    pub told_until: Option<Instant>,
+    /// The screen where a panel is open in the place an upright pill would lie down in.
+    pub no_place: Cell<Option<isize>>,
     /// The words of the song that plays. None of them can be known, too; `None` means nobody has said yet.
     pub lyrics: Option<Arc<[Line]>>,
     /// The brightness, 0–1, after its keys were pressed, and until when the pill shows it.
@@ -871,6 +878,8 @@ impl State {
             volume_until: None,
             louder: None,
             song_until: None,
+            told_until: None,
+            no_place: Cell::new(None),
             lyrics: None,
             light: None,
             hint: None,
@@ -1025,10 +1034,12 @@ impl State {
     }
     /// The app behind a notification. Some programs send theirs under a name of their own.
     pub fn sender(&self, n: &os::notify::Note) -> String {
-        let (id, name) = (&n.aumid, &n.app);
+        self.sender_of(&n.aumid, &n.app)
+    }
+    pub fn sender_of(&self, id: &str, name: &str) -> String {
         let under = |a: &str| id.strip_prefix(a).is_some_and(|r| r.starts_with('.'));
         let app = self.apps.iter().find(|a| a.id == *id).or_else(|| self.apps.iter().filter(|a| under(&a.id)).max_by_key(|a| a.id.len()));
-        app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).clone()
+        app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).to_string()
     }
     /// The list of notifications: the newest of each sender with the others behind it. With one sender there is nothing
     /// to keep apart.
@@ -1242,7 +1253,13 @@ impl State {
             Pill::Code
         } else if self.music().is_some() && self.song_until.is_some_and(|t| t > now) {
             Pill::Media
-        } else if self.timer.is_some() {
+        } else {
+            self.pill_rest()
+        }
+    }
+    /// What it shows when nothing has just happened. That can last for hours.
+    pub fn pill_rest(&self) -> Pill {
+        if self.timer.is_some() {
             Pill::Timer
         } else if self.music().is_some_and(|t| t.playing || self.keys.is_some_and(|k| k.hold)) {
             Pill::Media
@@ -1250,7 +1267,7 @@ impl State {
             Pill::Next(start, title.into())
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
-        } else if self.music().is_some() && self.gives_way().is_none_or(|t| t > now) {
+        } else if self.music().is_some() && self.gives_way().is_none_or(|t| t > Instant::now()) {
             Pill::Media
         } else {
             Pill::Idle
@@ -1276,20 +1293,50 @@ impl State {
     pub fn gives_way(&self) -> Option<Instant> {
         self.silent.filter(|_| self.cfg.pill.at_rest != AtRest::Greeting).map(|t| t + SILENCE)
     }
+    /// What the pill of an upright bar tells in full once, and then in short. `None`: nothing, or something that says so itself.
+    pub fn pill_news(&self) -> Option<String> {
+        match self.pill_rest() {
+            Pill::Timer => self.timer.as_ref().map(|t| format!("timer{}{}", t.focus, t.total)),
+            Pill::Agents => self.busy_agents().first().map(|a| format!("{}{}", a.id, a.phase.waits())),
+            Pill::Next(start, title) => Some(format!("{start}{title}")),
+            Pill::Media => Some("music".into()),
+            _ => None,
+        }
+    }
+    /// Whether the pill of an upright bar lies down over the windows to say all it has to say. What goes on for longer has
+    /// done so when it was new, and does it again while it is pointed at.
+    pub fn pill_lies(&self, monitor: isize) -> bool {
+        let (what, now) = (self.pill(monitor), Instant::now());
+        let news = [self.told_until, self.song_until.filter(|_| what == Pill::Media)].into_iter().flatten().any(|t| t > now);
+        let more = what != self.pill_rest() || news || self.keys.is_some_and(|k| k.monitor == monitor);
+        self.cfg.bar.edge.upright() && what != Pill::Idle && more && self.no_place.get() != Some(monitor)
+    }
     /// Whether the pill stays off the bar, as it has nothing to say.
     pub fn pill_away(&self, monitor: isize) -> bool {
         self.cfg.pill.at_rest == AtRest::Nothing && self.pill(monitor) == Pill::Idle
     }
     /// T3 Code, if it is installed.
     pub fn t3(&self) -> Option<&os::apps::App> {
-        self.apps.iter().find(|a| a.name.starts_with("T3 Code"))
+        self.app_by(Maker::T3)
+    }
+    /// The app agents of this kind belong to. One that is a command in a terminal has none.
+    pub fn app_by(&self, by: Maker) -> Option<&os::apps::App> {
+        by.apps().iter().find_map(|n| self.apps.iter().find(|a| a.name.starts_with(n)))
+    }
+    /// The window an agent works in, if it is known which processes run it: an app of its own, or the terminal.
+    pub fn window(&self, a: &Agent) -> Option<&os::wins::Win> {
+        a.within.iter().find_map(|p| self.wins.iter().find(|w| w.pid == *p))
+    }
+    /// The app that stands for an agent.
+    pub fn program(&self, a: &Agent) -> Option<&os::apps::App> {
+        self.app_by(a.by).or_else(|| self.app(self.owner.get(&self.window(a)?.hwnd)?))
     }
     /// The agents that wait for the user, or else those at work, if that is of interest.
     pub fn busy_agents(&self) -> Vec<&Agent> {
         let all = || self.agents.iter().flatten();
         let waiting: Vec<_> = all().filter(|a| a.phase.waits()).collect();
-        if waiting.is_empty() && self.cfg.alerts.agents == Agents::All {
-            all().filter(|a| a.phase == Phase::Working).collect()
+        if waiting.is_empty() {
+            all().filter(|a| a.phase == Phase::Working && self.cfg.alerts.of(a.by) == Agents::All).collect()
         } else {
             waiting
         }
@@ -1310,7 +1357,11 @@ impl State {
     }
     /// Does a program want the user?
     pub fn alert(&self, t: &Task) -> bool {
-        t.windows.iter().any(|w| self.attention.contains(w)) || !t.windows.is_empty() && self.t3().is_some_and(|a| a.id == t.id) && self.agents.iter().flatten().any(|a| a.phase.waits())
+        let here = |a: &Agent| match a.within[..] {
+            [] => !t.windows.is_empty() && self.app_by(a.by).is_some_and(|p| p.id == t.id),
+            _ => self.window(a).is_some_and(|w| t.windows.contains(&w.hwnd)),
+        };
+        t.windows.iter().any(|w| self.attention.contains(w)) || self.agents.iter().flatten().any(|a| a.phase.waits() && here(a))
     }
     /// The first event starting within the hour, own ones included.
     fn next_event(&self) -> Option<(i64, &str)> {
@@ -1354,7 +1405,7 @@ impl State {
     pub fn note(&self, id: u32) -> Option<&os::notify::Note> {
         self.toast.iter().map(|t| &t.note).chain(&self.notes).find(|n| n.id == id)
     }
-    /// Either the tray balloon or the Windows copy can arrive first. Only the latter has the launch address.
+    /// Either the tray balloon or the Windows copy can arrive first. Only the latter has the click action.
     pub fn click_target(&self, id: u32) -> Option<os::notify::Note> {
         let shown = self.note(id)?;
         if shown.aumid.trim().is_empty() || id == 0 && shown.tray.is_none() {
@@ -1367,7 +1418,8 @@ impl State {
         });
         let (Some(filed), None) = (copies.next(), copies.next()) else { return Some(shown.clone()) };
         // A replacement can reuse both the number and the second. Never transfer a different destination.
-        if shown.link.is_some() && shown.link != filed.link || id != 0 && (shown.source != filed.source || shown.asks != filed.asks) {
+        let balloon = shown.tray.is_some() && shown.click.is_none();
+        if !balloon && shown.click != filed.click || id != 0 && (shown.source != filed.source || shown.asks != filed.asks) {
             return Some(shown.clone());
         }
         let mut target = filed.clone();
@@ -1437,7 +1489,7 @@ pub mod tests {
             body: body.into(),
             at,
             face: None,
-            link: None,
+            click: None,
             source: None,
             asks: false,
             tray: None,
@@ -1512,7 +1564,7 @@ pub mod tests {
     fn a_stale_notification_click_cannot_open_a_different_toast() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         let note =
-            |id| os::notify::Note { id, app: String::new(), aumid: String::new(), title: String::new(), body: String::new(), at: 0, face: None, link: None, source: None, tray: None, asks: false };
+            |id| os::notify::Note { id, app: String::new(), aumid: String::new(), title: String::new(), body: String::new(), at: 0, face: None, click: None, source: None, tray: None, asks: false };
         st.notes.push(note(1));
         st.toast = Some(Toast { note: note(2), until: Instant::now(), to: To::Sender });
         assert_eq!(st.note(1), Some(&note(1)));
@@ -1529,14 +1581,14 @@ pub mod tests {
             body: "Hello".into(),
             at: 100,
             face: None,
-            link: Some("chat://one".into()),
+            click: Some(smooth_core::toast::Click::Tell("chat=1".into())),
             source: None,
             tray: None,
             asks: false,
         }
     }
     #[test]
-    fn a_click_keeps_the_tray_callback_and_the_filed_link_in_either_order() {
+    fn a_click_keeps_the_tray_callback_and_the_filed_action_in_either_order() {
         let mut st = with(vec![]);
         let filed = filed_note(23);
         st.notes.push(filed.clone());
@@ -1544,22 +1596,31 @@ pub mod tests {
         assert_eq!(st.click_target(23), Some(filed.clone()));
         let target = os::notify::Note { tray: Some(Default::default()), ..filed.clone() };
         for (id, at) in [(0, 95), (0, 105), (23, 100)] {
-            let shown = os::notify::Note { id, at, link: None, ..target.clone() };
+            let shown = os::notify::Note { id, at, click: None, ..target.clone() };
             st.toast = Some(Toast { note: shown, until: Instant::now(), to: To::Sender });
             assert_eq!(st.click_target(id).as_ref(), Some(&target));
             assert!(st.unique_notification(&target));
         }
         st.toast.as_mut().unwrap().note = target.clone();
-        for changed in [None, Some("chat://two".into())] {
-            st.notes[0].link = changed;
+        for changed in [None, Some(smooth_core::toast::Click::Tell("chat=2".into())), Some(smooth_core::toast::Click::Open("chat://two".into()))] {
+            st.notes[0].click = changed;
             assert_eq!(st.click_target(23).as_ref(), Some(&target));
             assert!(!st.unique_notification(&target));
         }
     }
     #[test]
+    fn a_replacement_cannot_give_a_plain_toast_new_launch_arguments() {
+        let mut st = with(vec![]);
+        let shown = os::notify::Note { click: None, ..filed_note(1) };
+        st.toast = Some(Toast { note: shown.clone(), until: Instant::now(), to: To::Sender });
+        st.notes = vec![filed_note(1)];
+        assert_eq!(st.click_target(1).as_ref(), Some(&shown));
+        assert!(!st.unique_notification(&shown));
+    }
+    #[test]
     fn a_tray_click_needs_one_recent_copy_from_the_same_app() {
         let mut st = with(vec![os::apps::App { id: "Vendor.Chat".into(), name: "Chat".into(), ..Default::default() }]);
-        let balloon = os::notify::Note { tray: Some(Default::default()), link: None, ..filed_note(0) };
+        let balloon = os::notify::Note { tray: Some(Default::default()), click: None, ..filed_note(0) };
         st.toast = Some(Toast { note: balloon.clone(), until: Instant::now(), to: To::Sender });
         for other in [
             os::notify::Note { aumid: "Unknown".into(), ..filed_note(1) },
@@ -1636,7 +1697,7 @@ pub mod tests {
     #[test]
     fn news_is_in_the_pill_or_on_a_card() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        let note = os::notify::Note { id: 1, app: "a".into(), aumid: String::new(), title: "b".into(), body: String::new(), at: 0, face: None, link: None, source: None, tray: None, asks: false };
+        let note = os::notify::Note { id: 1, app: "a".into(), aumid: String::new(), title: "b".into(), body: String::new(), at: 0, face: None, click: None, source: None, tray: None, asks: false };
         st.toast = Some(Toast { note, until: Instant::now() + Duration::from_secs(60), to: To::Sender });
         assert!(st.pill(1) == Pill::Toast && st.card(1).is_none());
         st.cfg.alerts.card = Corner::TopRight;
@@ -1661,6 +1722,35 @@ pub mod tests {
             source: Some(0),
             sources: 1,
         }
+    }
+    #[test]
+    fn the_pill_of_an_upright_bar_lies_down_only_to_tell() {
+        use smooth_core::config::Edge;
+        let look = os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.track = Some(track("player", true));
+        let soon = Some(Instant::now() + Duration::from_secs(60));
+        st.volume_until = soon;
+        assert!(!st.pill_lies(1), "it always does on the others");
+        for edge in [Edge::Left, Edge::Right] {
+            (st.cfg.bar.edge, st.volume_until) = (edge, soon);
+            assert!(st.pill_lies(1) && st.pill_lies(2));
+            // A panel is open there, on one of the screens.
+            st.no_place.set(Some(1));
+            assert!(!st.pill_lies(1) && st.pill_lies(2));
+            (st.volume_until, st.no_place) = (None, Cell::new(None));
+            assert!(!st.pill_lies(1), "music can go on for hours");
+            st.told_until = soon;
+            assert!(st.pill_lies(1));
+            (st.told_until, st.keys) = (None, Some(Keys { monitor: 2, width: 200.0, hold: false }));
+            assert!(!st.pill_lies(1) && st.pill_lies(2), "where it is pointed at");
+            st.keys = None;
+        }
+        let playing = st.pill_news();
+        assert!(playing.is_some());
+        st.track = None;
+        assert_eq!((st.pill_news(), st.pill_lies(1)), (None, false));
+        assert_ne!(playing, st.pill_news());
     }
     #[test]
     fn the_pill_keeps_the_song_until_the_next_one() {

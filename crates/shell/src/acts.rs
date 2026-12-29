@@ -6,14 +6,17 @@ use crate::state::*;
 use crate::surface::{Poke, STEP};
 use crate::views::topic;
 use crate::win;
+use smooth_core::agents::Maker;
 use smooth_core::config::{Island, Several, Tool, Tools};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
+use smooth_core::layout::Seat;
 use smooth_core::removal::Remove;
 use smooth_core::start::{StartPins, Tile};
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
-use smooth_core::{feeds, quickadd, Rect};
+use smooth_core::toast::Click;
+use smooth_core::{feeds, quickadd, rect, Rect};
 use smooth_platform::{apps, audio, clipboard, desks, media, net, notify, power, stats, taskbar, tray, util, wallpaper, wins};
 use std::sync::{atomic::Ordering::SeqCst, Arc};
 use std::time::{Duration, Instant};
@@ -33,8 +36,22 @@ pub struct At {
 #[derive(Default)]
 pub struct NoteClicks(Option<Arc<jobs::NoteClick>>);
 
+/// An app that accepted a click may still need its window brought forward.
+pub struct Unanswered {
+    sender: String,
+    front: isize,
+    tray: bool,
+}
+impl Unanswered {
+    fn should_show(&self, front: isize, windows: &[isize]) -> bool {
+        // A callback can start the app itself. Never reopen it after its window has gone.
+        self.front == front && (self.tray || !windows.is_empty() && !windows.contains(&front))
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum AfterClick {
+    Dismiss,
     Refresh,
     Fallback,
     Done,
@@ -67,9 +84,10 @@ impl NoteClicks {
             return AfterClick::Done;
         }
         match result {
+            notify::Activation::Told if st.unique_notification(&click.note) => AfterClick::Dismiss,
             notify::Activation::Invoked => AfterClick::Refresh,
             notify::Activation::Unavailable if st.unique_notification(&click.note) => AfterClick::Fallback,
-            notify::Activation::Cancelled | notify::Activation::Unavailable => AfterClick::Done,
+            notify::Activation::Cancelled | notify::Activation::Told | notify::Activation::Unavailable => AfterClick::Done,
         }
     }
 }
@@ -150,7 +168,7 @@ impl App {
         match a {
             Act::None | Act::Slide(_) => {}
             Act::Open(What::Menu(m)) => {
-                let mut x = at.x;
+                let mut point = (at.x, at.y);
                 // A menu of the bar has nothing to do with the panel that is open next to it.
                 if let Slot::Bar(i) = at.slot {
                     if self.panel().is_some_and(|p| grows_from(&self.st, p) != Some(i)) {
@@ -160,11 +178,11 @@ impl App {
                         self.close(false);
                         self.before = before;
                         if let Some((was, is)) = was.zip(self.screen(at.monitor).and_then(|s| s.resting_island(&self.st, i))) {
-                            x = crate::layout::follow_island(x, was, is);
+                            point = crate::layout::follow_island(self.st.cfg.bar.edge, point, was, is);
                         }
                     }
                 }
-                self.open_menu(What::Menu(m), at.monitor, x, at.y)
+                self.open_menu(What::Menu(m), at.monitor, point.0, point.1)
             }
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
@@ -428,11 +446,21 @@ impl App {
                     self.st.toast = None;
                     self.dirty |= topic::NOTES;
                 }
-                if let Some(link) = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::link(&r, &id)) {
+                let session = self.st.agents.iter().flatten().find(|a| a.id == id && a.by != Maker::T3);
+                let shows = self.st.app_by(Maker::OpenCode).filter(|_| session.is_some_and(|a| a.by == Maker::OpenCode));
+                if let Some(app) = shows {
+                    self.act(Act::Url(smooth_platform::opencode::link(&app.name, &id)), at);
+                } else if let Some(a) = session {
+                    let (window, title) = (self.st.window(a).map(|w| w.hwnd), a.title.clone());
+                    match window {
+                        Some(h) => self.act(Act::Window(h), at),
+                        None => self.say(tr("Its window was not found"), &title),
+                    }
+                } else if let Some(link) = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::link(&r, &id)) {
                     self.act(Act::Url(link), at);
                 }
             }
-            Act::NoteOpen(id) => self.open_note(id, at.monitor),
+            Act::NoteOpen(id) => self.open_note(id, at),
             Act::NoteDismiss(id) => self.dismiss(id),
             Act::NotesDismiss(ids) => ids.into_iter().for_each(|id| self.dismiss(id)),
             Act::Unfold(from) => {
@@ -648,7 +676,19 @@ impl App {
                     util::run(&own.unwrap_or_else(|| util::system(r"WindowsPowerShell\v1.0\powershell.exe")), "", admin);
                 });
             }
-            Act::Url(u) => self.open_url(u),
+            Act::Url(u) => {
+                self.expect();
+                self.close(false);
+                let shot = u.starts_with("ms-screenclip:");
+                let tools = self.st.cfg.tools.clone();
+                util::thread("open", move || {
+                    if shot {
+                        // Our own panel should not be in the picture.
+                        std::thread::sleep(Duration::from_millis(350));
+                    }
+                    launch(&tools, &u);
+                });
+            }
             Act::Unlist(p) => {
                 self.st.recent.retain(|r| !r.1.eq_ignore_ascii_case(&p));
                 self.dirty |= topic::SEARCH;
@@ -708,7 +748,11 @@ impl App {
                     Err(e) => self.say(tr("That did not work"), e),
                 }
                 if done.is_ok() || to == Claude::Off {
-                    self.set(|c| c.ai.claude = to != Claude::Off);
+                    self.set(|c| {
+                        c.ai.claude = to != Claude::Off;
+                        // Off is off: nothing is started either.
+                        c.ai.ask_claude &= c.ai.claude;
+                    });
                 }
                 self.after(Tick::Limits, 0);
                 self.st.claude_ready = crate::install::claude_ready();
@@ -781,14 +825,18 @@ impl App {
     }
     /// A click on something an app said: bring it forward. Unlike a click on its icon, this never puts it away.
     pub fn show(&mut self, id: &str) {
-        // On whatever screen it is.
-        let of = |mine: &dyn Fn(&str) -> bool| self.st.wins.iter().filter(|w| self.st.owner.get(&w.hwnd).is_some_and(|o| mine(o))).map(|w| w.hwnd).collect::<Vec<_>>();
-        let mut all = of(&|o| o == id);
+        self.bring(id, smooth_core::tasks::to_show(&self.windows_behind(id), self.st.active));
+    }
+    /// The windows of whoever said something, on whatever screen they are.
+    fn windows_behind(&self, id: &str) -> Vec<isize> {
+        // A program that is not in the app list goes by its path, but its messages have the name it gives itself.
+        let of = |mine: &dyn Fn(&str) -> bool| self.st.wins.iter().filter(|w| mine(&w.aumid) || self.st.owner.get(&w.hwnd).is_some_and(|o| mine(o))).map(|w| w.hwnd).collect::<Vec<_>>();
+        let all = of(&|o| o == id);
         if all.is_empty() {
             // A browser does not say which of its profiles it was.
-            all = of(&|o| smooth_core::tasks::is_profile(o, id));
+            return of(&|o| smooth_core::tasks::is_profile(o, id));
         }
-        self.bring(id, smooth_core::tasks::to_show(&all, self.st.active));
+        all
     }
     fn bring(&mut self, id: &str, window: Option<isize>) {
         let Some(w) = window else {
@@ -834,18 +882,12 @@ impl App {
             self.close(true);
         }
     }
-    fn open_url(&mut self, u: String) {
-        self.expect();
-        self.close(false);
-        let shot = u.starts_with("ms-screenclip:");
-        let tools = self.st.cfg.tools.clone();
-        util::thread("open", move || {
-            if shot {
-                // Our own panel should not be in the picture.
-                std::thread::sleep(Duration::from_millis(350));
-            }
-            launch(&tools, &u);
-        });
+    pub fn check_answer(&mut self) {
+        let Some(waiting) = self.unanswered.take() else { return };
+        let windows = self.windows_behind(&waiting.sender);
+        if waiting.should_show(wins::foreground(), &windows) {
+            self.bring(&waiting.sender, smooth_core::tasks::to_show(&windows, self.st.active));
+        }
     }
     pub fn stop_note_click(&mut self) {
         self.note_clicks.cancel();
@@ -853,7 +895,7 @@ impl App {
         self.unanswered = None;
         self.cancel(Tick::Answer);
     }
-    fn open_note(&mut self, id: u32, monitor: isize) {
+    fn open_note(&mut self, id: u32, at: At) {
         let Some(mut n) = self.st.click_target(id) else { return };
         // After a while of focus: to the break that has begun, and to what came in the meantime.
         let home = self.st.toast.as_ref().is_some_and(|t| t.note.id == id && t.to == To::Timer(true));
@@ -862,7 +904,7 @@ impl App {
         self.hide_note(id);
         if home {
             self.note_clicks.cancel();
-            self.open(What::Home, Some(monitor), None);
+            self.open(What::Home, Some(at.monitor), None);
             return;
         }
         // Clicking the filed copy may also answer a balloon that came first.
@@ -872,25 +914,41 @@ impl App {
                 self.hide_note(0);
             }
         }
+        if let Some(Click::Open(url)) = &n.click {
+            self.note_clicks.cancel();
+            if self.st.unique_notification(&n) {
+                self.dismiss(n.id);
+            }
+            self.act(Act::Url(url.clone()), at);
+            return;
+        }
         self.close(false);
         if !self.st.unique_notification(&n) || self.st.notes_denied || self.run.hands_off {
             self.note_clicks.cancel();
             self.note_fallback(&n);
             return;
         }
-        // Leave the original in Windows until Windows itself handles the click.
+        // A callback can start the app. Only help an existing window to the front, and only after success.
+        let front = (matches!(n.click, Some(Click::Tell(_))) && !self.windows_behind(&self.st.sender(&n)).is_empty()).then(wins::foreground);
+        // Keep the original until we know who handled the click.
         let Some(click) = self.note_clicks.begin(n) else { return };
-        // Windows handles activation. Do not give an unrelated window focus if the click is cancelled.
         wins::let_forward();
         let link = self.link.clone();
         self.later(Tick::Opening, 10_000);
         util::thread("notification", move || {
             let result = notify::activate(&click.note, &click.cancelled);
-            link.send(jobs::Msg::Activated(click, result));
+            link.send(jobs::Msg::Activated(click, result, front));
         });
     }
-    pub fn note_opened(&mut self, click: Arc<jobs::NoteClick>, result: notify::Activation) {
+    pub fn note_opened(&mut self, click: Arc<jobs::NoteClick>, result: notify::Activation, front: Option<isize>) {
         match self.note_clicks.finish(&self.st, &click, result) {
+            AfterClick::Dismiss => {
+                self.dismiss(click.note.id);
+                if let Some(front) = front {
+                    self.unanswered = Some(Unanswered { sender: self.st.sender(&click.note), front, tray: false });
+                    self.later(Tick::Answer, 1000);
+                }
+            }
             AfterClick::Refresh => self.to.notes(notify::Cmd::Look),
             AfterClick::Fallback => self.note_fallback(&click.note),
             AfterClick::Done => {}
@@ -900,17 +958,12 @@ impl App {
         }
     }
     fn note_fallback(&mut self, n: &notify::Note) {
-        if let Some(link) = &n.link {
-            if self.st.unique_notification(n) {
-                self.dismiss(n.id);
-            }
-            self.open_url(link.clone());
-        } else if n.tray.as_ref().is_some_and(tray::balloon_clicked) {
+        if n.tray.as_ref().is_some_and(tray::balloon_clicked) {
             // Not every program listens. Then its window has to do.
             let front = wins::foreground();
             let there = n.tray.as_ref().is_some_and(|i| tray::owner_pid(i) == tray::window_pid(front));
             if !n.aumid.is_empty() && !there {
-                self.unanswered = Some((self.st.sender(n), front));
+                self.unanswered = Some(Unanswered { sender: self.st.sender(n), front, tray: true });
                 self.later(Tick::Answer, 1000);
             }
         } else if !n.aumid.is_empty() {
@@ -940,7 +993,14 @@ impl App {
     fn tray_icon(&mut self, i: usize, at: At, c: tray::Click) {
         // Keyboard users can have their pointer on an entirely different monitor.
         if let (Some(t), Some(screen)) = (self.st.tray.get(i).cloned(), self.screen(at.monitor)) {
-            let (x, y, place) = screen.on_desktop((at.x, at.y), at.from);
+            let mut point = (at.x, at.y);
+            if screen.edge.upright() && matches!(at.slot, Slot::Bar(_)) {
+                // Programs open their menus at that point, above or below it. This way it is beside the bar.
+                let s = Seat { off: crate::layout::strip(&self.st), ..screen.seat(rect(at.x, at.y, 0.0, 0.0)) };
+                let r = screen.edge.place((screen.ctx.w, screen.ctx.h), s);
+                point = (r.x, r.y);
+            }
+            let (x, y, place) = screen.on_desktop(point, at.from);
             // Some programs open their menu with the left button too.
             if c == tray::Click::Right || self.shown.panel.is_none() {
                 self.begin_tray_menu(screen.input, t.hwnd, tray::owner_pid(&t));
@@ -1145,11 +1205,23 @@ mod tests {
     use notify::Activation::*;
 
     #[test]
+    fn a_callback_can_raise_a_window_but_never_restart_an_app() {
+        let waiting = Unanswered { sender: "Chat".into(), front: 8, tray: false };
+        assert!(waiting.should_show(8, &[9]));
+        assert!(!waiting.should_show(8, &[]));
+        assert!(!waiting.should_show(8, &[8, 9]));
+        assert!(!waiting.should_show(7, &[9]));
+        let tray = Unanswered { tray: true, ..waiting };
+        assert!(tray.should_show(8, &[]));
+        assert!(!tray.should_show(7, &[]));
+    }
+
+    #[test]
     fn only_a_missing_windows_target_allows_a_second_way_to_open_the_message() {
         let mut st = state();
         st.notes.push(filed_note(1));
         let mut pending = NoteClicks::default();
-        for (result, expected) in [(Invoked, AfterClick::Refresh), (Cancelled, AfterClick::Done), (Unavailable, AfterClick::Fallback)] {
+        for (result, expected) in [(Told, AfterClick::Dismiss), (Invoked, AfterClick::Refresh), (Cancelled, AfterClick::Done), (Unavailable, AfterClick::Fallback)] {
             let request = pending.begin(st.click_target(1).unwrap()).unwrap();
             assert!(pending.begin(filed_note(1)).is_none());
             assert_eq!(pending.finish(&st, &request, result), expected);
@@ -1191,7 +1263,7 @@ mod tests {
     fn losing_or_replacing_the_target_stops_the_worker_and_prevents_fallback() {
         let mut st = state();
         let mut pending = NoteClicks::default();
-        for notes in [vec![], vec![notify::Note { link: Some("chat://two".into()), ..filed_note(1) }], vec![filed_note(1), filed_note(1)]] {
+        for notes in [vec![], vec![notify::Note { click: Some(Click::Tell("chat=2".into())), ..filed_note(1) }], vec![filed_note(1), filed_note(1)]] {
             let request = pending.begin(filed_note(1)).unwrap();
             st.notes = notes;
             pending.check(&st);
@@ -1200,6 +1272,8 @@ mod tests {
             // Also validate at the point of fallback if no cancellation came first.
             let late = pending.begin(filed_note(1)).unwrap();
             assert_eq!(pending.finish(&st, &late, Unavailable), AfterClick::Done);
+            let delivered = pending.begin(filed_note(1)).unwrap();
+            assert_eq!(pending.finish(&st, &delivered, Told), AfterClick::Done);
         }
     }
 }
