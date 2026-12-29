@@ -131,6 +131,8 @@ pub enum Tick {
     Start,
     /// Has a program done something about the click on its message?
     Answer,
+    /// Stop waiting if the shell is unresponsive.
+    Opening,
 }
 
 struct TrayMenu {
@@ -264,6 +266,7 @@ pub struct App {
     agents_at: Option<(u64, std::time::SystemTime)>,
     /// The app whose message was clicked, and the window that was in front then.
     pub unanswered: Option<(String, isize)>,
+    pub note_clicks: crate::acts::NoteClicks,
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
     /// Another program's file or text hangs on it, over our windows.
@@ -465,6 +468,7 @@ impl App {
             used_up: HashMap::new(),
             agents_at: None,
             unanswered: None,
+            note_clicks: Default::default(),
             hover: None,
             edge: None,
             dropping: false,
@@ -604,7 +608,7 @@ impl App {
                     let ms = next.map_or(60_000, |t| t.saturating_duration_since(Instant::now()).as_millis().min(60_000) as u32 + 1);
                     SetTimer(Some(util::hwnd(self.host)), 1, ms, None);
                     if !GetMessageW(&mut m, None, 0, 0).as_bool() {
-                        self.quit = true;
+                        self.quit();
                     }
                     // Without this the key that wakes us up types nothing.
                     let _ = TranslateMessage(&m);
@@ -612,7 +616,7 @@ impl App {
                 }
                 while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                     if m.message == WM_QUIT {
-                        self.quit = true;
+                        self.quit();
                     }
                     let _ = TranslateMessage(&m);
                     DispatchMessageW(&m);
@@ -1110,6 +1114,7 @@ impl App {
                     self.show(&id);
                 }
             }
+            Tick::Opening => self.note_clicks.cancel(),
         }
     }
 
@@ -1587,6 +1592,7 @@ impl App {
                 self.dirty |= topic::APPS;
             }
             Msg::Notes(e) => self.notes(e),
+            Msg::Activated(click, result) => self.note_opened(click, result),
             Msg::Tray(e) => self.tray(e),
             Msg::Numbers(n) => {
                 st.numbers = n;
@@ -2827,10 +2833,14 @@ impl App {
             return;
         }
         match e {
-            notify::Event::Denied => self.st.notes_denied = true,
+            notify::Event::Denied => {
+                self.stop_note_click();
+                self.st.notes_denied = true;
+            }
             notify::Event::All(v, new) => {
                 self.st.notes_denied = false;
                 self.st.notes = v;
+                self.note_clicks.check(&self.st);
                 if !new.is_empty() {
                     self.banner.told(Instant::now());
                 }
@@ -3334,6 +3344,7 @@ impl App {
             self.later(Tick::Calendars, 0);
         }
         if now.reads_notifications() != self.to.notes.is_some() {
+            self.stop_note_click();
             self.to.notes(notify::Cmd::Stop);
             self.to.notes = now.reads_notifications().then(|| notify::start(self.link.post(Msg::Notes)));
             self.st.notes.clear();
@@ -3462,9 +3473,11 @@ impl App {
     }
 
     pub fn quit(&mut self) {
+        self.stop_note_click();
         self.quit = true;
     }
     fn leave(&mut self) {
+        self.stop_note_click();
         self.end_peek();
         wins::let_banner();
         // From now on nobody is told that this copy is running, so another one can take its place.

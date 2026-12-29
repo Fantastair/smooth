@@ -1,4 +1,7 @@
 //! Notifications that other apps show.
+mod activate;
+pub use activate::{activate, Activation};
+
 use crate::sqlite::Db;
 use crate::Post;
 use smooth_core::looks::{Asks, Looks};
@@ -94,8 +97,6 @@ fn read(known: &[Note]) -> Option<Vec<Note>> {
 fn notes(db: &Db, now: i64, booted: i64, known: &[Note]) -> Option<Vec<Note>> {
     // One that has run out stays there for a while. Some are only good until Windows starts anew.
     const ALL: &CStr = c"SELECT n.Id, n.Payload, h.PrimaryId, n.ArrivalTime, CASE WHEN n.ExpiresOnReboot IN (1, 'TRUE') THEN n.BootId END, n.\"Group\" FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Type = 'toast' AND (coalesce(n.ExpiryTime, 0) = 0 OR n.ExpiryTime > ?1)";
-    // What the sender gave apart from the text, which then only says `{name}` in that place.
-    const VALUES: &CStr = c"SELECT Key, Value FROM NotificationData WHERE NotificationId = ?1";
     let mut out = vec![];
     for row in db.rows(ALL, (now + EPOCH) * SECOND)? {
         let [id, xml, sender, at, boot, group] = <[String; 6]>::try_from(row).ok()?;
@@ -104,26 +105,32 @@ fn notes(db: &Db, now: i64, booted: i64, known: &[Note]) -> Option<Vec<Note>> {
             continue;
         }
         let id: u32 = id.parse().ok()?;
-        // Without that table there is still the text.
-        let values = if xml.contains('{') { db.rows(VALUES, id as i64).unwrap_or_default() } else { vec![] };
-        let values: Vec<(String, String)> = values.into_iter().filter_map(|r| <[String; 2]>::try_from(r).ok()).map(|[k, v]| (k, v)).collect();
-        let mut lines = lines(&xml, &values);
-        let title = if lines.is_empty() { String::new() } else { lines.remove(0) };
-        out.push(Note {
-            id,
-            app: known.iter().find(|n| n.aumid == sender).map_or_else(|| crate::apps::sender_name(&sender), |n| n.app.clone()),
-            link: link(&xml).or_else(|| session(&sender, &group)),
-            aumid: sender,
-            title,
-            body: lines.join("\n"),
-            at: at.parse::<i64>().unwrap_or(0) / SECOND - EPOCH,
-            face: face(&xml),
-            source: source(&xml, &values),
-            asks: asks(&xml),
-            tray: None,
-        });
+        out.push(decode(db, id, sender, &at, &xml, &group, known));
     }
     Some(out)
+}
+
+fn decode(db: &Db, id: u32, sender: String, at: &str, xml: &str, group: &str, known: &[Note]) -> Note {
+    // What the sender gave apart from the text, which then only says `{name}` in that place.
+    const VALUES: &CStr = c"SELECT Key, Value FROM NotificationData WHERE NotificationId = ?1";
+    // Without that table there is still the text.
+    let values = if xml.contains('{') { db.rows(VALUES, id as i64).unwrap_or_default() } else { vec![] };
+    let values: Vec<(String, String)> = values.into_iter().filter_map(|r| <[String; 2]>::try_from(r).ok()).map(|[k, v]| (k, v)).collect();
+    let mut lines = lines(xml, &values);
+    let title = if lines.is_empty() { String::new() } else { lines.remove(0) };
+    Note {
+        id,
+        app: known.iter().find(|n| n.aumid == sender).map_or_else(|| crate::apps::sender_name(&sender), |n| n.app.clone()),
+        link: link(xml).or_else(|| session(&sender, group)),
+        aumid: sender,
+        title,
+        body: lines.join("\n"),
+        at: at.parse::<i64>().unwrap_or(0) / SECOND - EPOCH,
+        face: face(xml),
+        source: source(xml, &values),
+        asks: asks(xml),
+        tray: None,
+    }
 }
 /// The official way, in case the other one stops working.
 fn ask(n: &UserNotification) -> Result<Note> {
@@ -299,6 +306,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_website_keeps_the_sender_separator() {
+        let n = Note {
+            id: 1,
+            app: "Browser".into(),
+            aumid: "Browser.App".into(),
+            title: String::new(),
+            body: String::new(),
+            at: 0,
+            face: None,
+            link: None,
+            source: Some("test.example".into()),
+            asks: false,
+            tray: None,
+        };
+        assert_eq!(n.whole_sender(), "Browser · test.example");
+    }
+
+    #[test]
     fn only_current_toasts_are_read() {
         let db = Db::open(std::path::Path::new(":memory:")).unwrap();
         assert!(notes(&db, 0, 0, &[]).is_none(), "a list that looks different is not an empty one");
@@ -316,6 +341,16 @@ mod tests {
         let all = notes(&db, 1000, 500 * SECOND, std::slice::from_ref(&known)).unwrap();
         assert_eq!(all.iter().map(|n| n.id).collect::<Vec<_>>(), [1, 3, 4, 8], "2 has run out, 5 is no toast, 6 and 7 are from before the restart");
         assert_eq!(all[0], Note { id: 1, title: "Hi".into(), body: "there".into(), at: 900, ..known });
+        // Two same-looking toasts are separately addressable. Only the selected ID may be opened.
+        assert!(all[0].unique_in(&all));
+        assert_eq!(all[0].current(&db, 1000), Some(true));
+        assert_eq!(all[0].current(&db, 1001), Some(false));
+        assert_eq!(Note { id: 2, ..all[0].clone() }.current(&db, 1000), Some(false));
+        assert_eq!(Note { id: 5, ..all[0].clone() }.current(&db, 1000), Some(false));
+        assert_eq!(Note { id: 42, ..all[0].clone() }.current(&db, 1000), Some(false));
+        assert_eq!(Note { aumid: "Other".into(), ..all[0].clone() }.current(&db, 1000), Some(false));
+        assert!(!Note { aumid: "Some.App\0other".into(), ..all[0].clone() }.unique_in(&all));
+        let old = all[0].clone();
         for sql in [
             c"CREATE TEMP TABLE NotificationData (NotificationId, Key, Value)",
             c"INSERT INTO NotificationData VALUES (1, 'who', 'Jan'), (3, 'who', 'Ola')",
@@ -323,7 +358,9 @@ mod tests {
         ] {
             db.rows(sql, 0).unwrap();
         }
+        assert_eq!(old.current(&db, 1000), Some(false));
         let all = notes(&db, 1000, 500 * SECOND, &[]).unwrap();
+        assert_eq!(all[0].current(&db, 1000), Some(true));
         assert_eq!(all.iter().map(|n| n.title.as_str()).collect::<Vec<_>>(), ["Jan", "Ola", "{who}", "{who}"]);
     }
 
