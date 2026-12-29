@@ -1393,7 +1393,9 @@ mod tests {
         use smooth_core::config::Seat;
         let mut st = State::new(Default::default(), plain());
         st.accounts = smooth_core::usage::own(r#"[{"name":"Plan","windows":[{"label":"Tokens","used":20}]},{"name":"API","currency":"USD","balance":12}]"#, "file", 0);
+        st.accounts.extend(smooth_core::usage::own(r#"{"balance":"95.50","total_used":"4.50"}"#, "credits.json", 0));
         let balance = st.accounts[1].balance.as_ref().unwrap().display();
+        let credits = st.accounts[2].balance.as_ref().unwrap().display();
         for mode in [Detail::Rings, Detail::Numbers, Detail::Names] {
             st.cfg.ai.detail = mode;
             for count in [Count::Used, Count::Left] {
@@ -1401,6 +1403,7 @@ mod tests {
                 let text = detail(&st, Island::Ai, 0);
                 assert!(text.contains(&format!("API {balance}")));
                 assert!(text.contains(&format!("Plan Tokens: {}", limit(&st.cfg.ai, 20.0))));
+                assert!(text.ends_with(&format!("Vercel AI Gateway {credits}")));
             }
         }
         for seat in [Seat::Panel, Seat::Hidden] {
