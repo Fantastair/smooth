@@ -19,8 +19,8 @@ written in Rust, drawn by the compositor that Windows itself uses. No browser en
 limits, GitHub activity, screen time, wallpaper. Drag islands and apps to reorder them, within the middle of the bar or to one of its
 ends, or put them all on one strip of glass from side to side. Icons grow under the pointer, windows show live previews
 that can be dragged to where the window should go, a program that wants you turns amber. It appears on every screen, at
-the bottom or at the top. It can hide by itself, always or only while a window reaches it: touch the edge of the screen
-and it comes out from under the pointer, spreading to both sides.
+the bottom, at the top or upright at one of the sides. It can hide by itself, always or only while a window reaches it:
+touch the edge of the screen and it comes out from under the pointer, spreading to both sides.
 
 Hover over a player on the bar to play, pause or skip tracks from its window preview. Smooth shows the controls the
 player offers to Windows when it can match the app to a single media session. Turn off *Settings → Home panel → Music*
@@ -62,11 +62,13 @@ Tapping a text field calls the keyboard of Windows, and the bar and its panels m
 
 **AI plan limits** of all your accounts are one small mark on the bar, a ring for each that empties as the plan is used,
 quiet until little is left. A click shows how much of every limit is left, when it starts over, and whether it will last at
-this pace. The numbers come from what other programs keep on your computer: [T3 Code](https://github.com/pingdotgg/t3code)
-(every account you use in it, also when it works in WSL), the Claude app, Claude Code, Codex, or [any file or address of your own](#limits-from-anywhere).
+this pace. Those who want more on the bar can have a ring with the symbol of the service for each account, numbers, names, and the session together
+with the week. With many accounts the panel can put those of one service together. The numbers come from what other programs keep on your computer: [T3 Code](https://github.com/pingdotgg/t3code)
+(every account you use in it, also when it works in WSL), the Claude app, Claude Code, Codex, Orca, or [any file or address of your own](#limits-from-anywhere).
 
 **Agents.** If you let several of them work in T3 Code, the pill can tell you when one is done, has a question or needs your
-permission, and a click opens that thread. Off until you switch it on under *Notifications*.
+permission, and a click opens that thread. Sessions of GitHub Copilot, in its app or in a terminal, and those of OpenCode or OpenChamber can do the same. Off until you switch it on
+under *Notifications*.
 
 **Quick settings** hold Wi-Fi, Bluetooth with the batteries of your devices, sound output, a volume for every app, brightness
 (external monitors too), power mode, colour picker, night light, and the icons other programs keep in the notification area.
@@ -219,14 +221,21 @@ else talks to the network only once you switch it on:
 | GitHub activity | your public contributions page, once you enter a user name |
 | Calendars | the `.ics` addresses you add |
 | Lyrics | title and artist of each song you play, once, to [LRCLIB](https://lrclib.net) |
-| AI plan limits | the `https://` addresses you add, if any |
+| AI plan limits | the `https://` addresses you add, if any; Claude Code and Codex ask their own makers when you let Smooth start them |
 
 Login codes are found by looking at notifications on your computer, stay there, and are never written to the disk unless you
 pin one. The clipboard list, pictures included, is a folder on your computer and nothing else. It can be switched off, and
-leaves out what password managers mark as private, and text that looks like an access key. AI plan limits come from files T3 Code, the Claude app and Codex keep on
-your computer and from the status line of Claude Code, which you can connect and disconnect in the settings; Smooth never
-signs in anywhere for them. The pictures of people in notifications come from the list of notifications Windows keeps, which
+leaves out what password managers mark as private, and text that looks like an access key. AI plan limits come from files T3 Code, the Claude app, Codex and, if you
+switch it on, Orca keep on your computer and from the status line of Claude Code, which you can connect and disconnect in the settings. If you allow it there, Smooth
+also starts Claude Code and Codex now and then, hidden, to ask them how much is left. They use their own sign-in; Smooth never signs in anywhere,
+and never reads the keys of another program. The pictures of people in notifications come from the list of notifications Windows keeps, which
 is only read while the home panel, the pill or login codes need it.
+
+## Several accounts of Claude Code
+
+If you keep them apart with `CLAUDE_CONFIG_DIR`, each account shows up on its own, named after its folder: `.claude-work` is *Claude work*.
+Smooth connects one folder by itself. For the others, copy the `statusLine` part of that `settings.json` into theirs. Claude Code inside
+WSL can use the same command, with the path of Linux and `WSLENV=CLAUDE_CONFIG_DIR` in front of it.
 
 ## Limits from anywhere
 
@@ -241,34 +250,25 @@ can put a limit on the bar:
 ```
 
 `used` is a percentage unless there is an `of`. `resets_at` is a date or Unix seconds, `minutes` is how long the limit runs; both
-may be left out. For several accounts, give a list of these, or `{"accounts": [...]}`. The file is read again every few minutes.
+may be left out. For several accounts, give a list of these, or `{"accounts": [...]}`. The file is read again as soon as it changes, an address every five minutes.
 
-### Pay-as-you-go balances
-
-For a prepaid API, give the amount still available and its three-letter currency code. The same source can
-show a subscription and a balance together.
+Where you pay by use there is no share, only what is left. Give that instead, or next to the windows:
 
 ```json
 [
-  {"name": "Plan", "windows": [{"used": 40}]},
-  {"name": "API", "balance": "12.50", "currency": "USD"}
+  { "name": "API", "balance": 12.40, "currency": "USD" },
+  { "name": "Work", "maker": "Claude", "windows": [{ "label": "Spending", "used": 250, "of": 1000, "currency": "USD" }] }
 ]
 ```
 
-The bar shows `$12.50` next to the plan ring, even in compact mode. Click for the currency code and more
-decimal places. Switching between used and left only changes percentages. Choose *In the panel* or *Hidden*
-under *Accounts* to keep an amount off the bar.
-
-- `balance` takes a number or decimal string. `amount` and `total_balance` also work, as does
-  `"balance": {"amount": 12.50, "currency": "USD"}`. An account can have both `windows` and a balance.
-- Give each account in a list a distinct name. A single local balance can use the file name without the extension.
-- A script can also save the response from [DeepSeek](https://api-docs.deepseek.com/api/get-user-balance/),
-  [OpenRouter](https://openrouter.ai/docs/api/api-reference/credits/get-remaining-credits) or
-  [Vercel AI Gateway](https://vercel.com/docs/ai-gateway/sdks-and-apis/rest-api#check-credit-balance) directly.
-  Smooth reads each DeepSeek currency separately and subtracts OpenRouter usage from purchased credits.
-  For Vercel, Smooth shows `balance` in USD. Lifetime spending (`total_used`) and Token Pass credits stay separate.
-  Keep API keys in the script's environment. Smooth reads the saved JSON or an HTTPS feed you supply.
-  Never put a key in the URL.
+`currency` is a code of three letters, or a word such as `credits`. `maker` names the service an account belongs to, so that accounts of one
+service stand together. Smooth also reads saved balance responses from [DeepSeek](https://api-docs.deepseek.com/api/get-user-balance/),
+[OpenRouter](https://openrouter.ai/docs/api/api-reference/credits/get-remaining-credits) and
+[Vercel AI Gateway](https://vercel.com/docs/ai-gateway/sdks-and-apis/rest-api#check-credit-balance).
+For Vercel, `balance` is the USD amount left after lifetime spending (`total_used`). Token Pass credits are separate.
+A script that asks every now and then and saves the answer is enough. The key stays with that script. Smooth has no place for one,
+and it does not belong into an address either. What `agy usage --json` of Antigravity prints is understood in the same way. Smooth does not start
+that one, because Google does not want other programs to.
 
 ## Known limits
 
